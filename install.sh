@@ -9,6 +9,16 @@ YELLOW='\033[0;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+# Prompts read the terminal, not stdin: under the documented `curl | bash`,
+# stdin IS the script. With no terminal to ask (CI, piped runs, tests setting
+# DEV_INSTALL_NO_PROMPT) every prompt answers no.
+ask() {
+  choice=""
+  [[ -z "$DEV_INSTALL_NO_PROMPT" ]] || return 0
+  { read -r choice; } 2>/dev/null </dev/tty
+  return 0
+}
+
 echo -e "${GREEN}Dev session manager installer${NC}"
 echo ""
 
@@ -38,7 +48,7 @@ if command -v brew &>/dev/null; then
     echo -e "  ${GREEN}✓${NC} claude (AI popup: Prefix a)"
   else
     echo -ne "  ${YELLOW}Install claude-code for AI popup? (y/n) ${NC}"
-    read -r choice
+    ask
     if [[ "$choice" == [yY] ]]; then
       echo -e "  ${BLUE}Installing claude-code...${NC}"
       brew install claude-code || echo -e "  ${RED}✗${NC} Installation failed. Install manually: ${BLUE}brew install claude-code${NC}"
@@ -57,7 +67,7 @@ if command -v brew &>/dev/null; then
     echo -e "  ${GREEN}✓${NC} kb (Kanban popup: Prefix k)"
   else
     echo -ne "  ${YELLOW}Install kb for Kanban popup? (y/n) ${NC}"
-    read -r choice
+    ask
     if [[ "$choice" == [yY] ]]; then
       echo -e "  ${BLUE}Installing kb...${NC}"
       brew install jeryldev/tap/kb || echo -e "  ${RED}✗${NC} Installation failed. Install manually: ${BLUE}brew install jeryldev/tap/kb${NC}"
@@ -71,7 +81,7 @@ if command -v brew &>/dev/null; then
     echo -e "  ${GREEN}✓${NC} lazygit (Git popup: Prefix g)"
   else
     echo -ne "  ${YELLOW}Install lazygit for Git popup? (y/n) ${NC}"
-    read -r choice
+    ask
     if [[ "$choice" == [yY] ]]; then
       echo -e "  ${BLUE}Installing lazygit...${NC}"
       brew install lazygit || echo -e "  ${RED}✗${NC} Installation failed. Install manually: ${BLUE}brew install lazygit${NC}"

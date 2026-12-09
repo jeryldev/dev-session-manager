@@ -13,13 +13,17 @@ setup() {
 
     # Create a .zshrc so zsh detection passes
     touch "$HOME/.zshrc"
+
+    # Prompts read /dev/tty, which a run from a terminal has: without this the
+    # suite would block on a real prompt. It makes every prompt answer no.
+    export DEV_INSTALL_NO_PROMPT=1
 }
 
 teardown() {
     teardown_temp_home
 }
 
-# Helper: run install.sh with stdin piped (to answer prompts)
+# Helper: run install.sh (prompts auto-declined via DEV_INSTALL_NO_PROMPT)
 run_install() {
     run bash -c "SHELL=/bin/zsh HOME='$HOME' bash '$INSTALL_SH' $*"
 }
