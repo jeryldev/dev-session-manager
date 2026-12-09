@@ -457,3 +457,23 @@ popup_clients() { tmux list-clients -F '#{session_name}' | grep -cv '^dev-myrepo
     press q
     until_true '! pgrep -f "__dashboard" >/dev/null'
 }
+
+@test "in the dashboard, t leaves a busy agent's tab alone and says why" {
+    press "$PREFIX" 2
+    until_true '[ "$(tmux display-message -p -t "=dev-myrepo-grid:" "#{window_index}")" = 2 ]'
+    local ws; ws="$(tmux show-options -w -t '=dev-myrepo-grid:2' -v @dev_ws_id)"
+    press "$PREFIX" a
+    until_true '[ "$(attached "ai-${ws}")" = 1 ]'
+    press "$PREFIX" d
+    until_true '[ "$(attached "ai-${ws}")" = 0 ]'
+    press "$PREFIX" O
+    until_true 'grep -aq "q close" "$SCREEN"'
+    press 2
+    until_true 'grep -aq "▶2 myrepo-feat" "$SCREEN"'
+    press t
+    until_true 'grep -aq "switch it from its popup" "$SCREEN"'
+    [ -z "$(tmux show-options -w -t "=dev-myrepo-grid:2" -qv @dev_ai_cmd)" ]
+    tmux has-session -t "=ai-${ws}-claude"
+    press q
+    until_true '! pgrep -f "__dashboard" >/dev/null'
+}

@@ -3604,7 +3604,7 @@ _dev_dashboard() {
         return 0
     fi
     local selected="$(tmux display-message -p -t "$pane" '#{window_index}' 2>/dev/null)"
-    local key action n size width rows screen fetched=-1 nl=$'\n' eol=$'\e[K\n'
+    local key action n size width rows screen fetched=-1 nl=$'\n' eol=$'\e[K\n' notice=""
     # Each frame is drawn over the last one, never after clearing the screen:
     # reading the grid takes long enough that a cleared screen shows as a
     # blank flash on every refresh.
@@ -3619,6 +3619,10 @@ _dev_dashboard() {
                 fetched=$SECONDS
             fi
             screen="$(_dev_dashboard_frame "$grid_session" "$width" "$selected" "$rows")"
+            if [[ -n "$notice" ]]; then
+                screen+="${nl} ${notice}"
+                notice=""
+            fi
             print -rn -- $'\e[H'"${screen//$nl/$eol}"$'\e[K\e[J'
             key=""
             read -s -k 1 -t 2 key </dev/tty 2>/dev/null || fetched=-1
@@ -3643,10 +3647,20 @@ _dev_dashboard() {
                     if _dev_tab_exists "$grid_session" "$n"; then
                         local cur_cmd="$(tmux show-options -w -t "=${grid_session}:${n}" -qv @dev_ai_cmd 2>/dev/null)"
                         [[ -n "$cur_cmd" ]] || cur_cmd="$(_dev_agent_cfg ai_cmd)"
-                        local next_cmd=agy
-                        [[ "${cur_cmd:t}" == agy ]] && next_cmd=claude
-                        tmux set-option -w -t "=${grid_session}:${n}" @dev_ai_cmd "$next_cmd"
+                        # As prefix A: a busy agent is never stopped from one
+                        # key; an idle one is stopped, so the tab's next start
+                        # runs the new tool.
+                        local tool_ws="$(tmux show-options -w -t "=${grid_session}:${n}" -qv @dev_ws_id 2>/dev/null)" tool_session="" doing=""
+                        [[ -n "$tool_ws" ]] && tool_session="$(_dev_agent_session_of "$tool_ws" 2>/dev/null)"
+                        [[ -n "$tool_session" ]] && doing="$(_dev_agent_doing "$(tmux capture-pane -p -t "=${tool_session}:" 2>/dev/null | _dev_agent_screen_state)")"
+                        if [[ -n "$doing" ]]; then
+                            notice="tab ${n}'s agent ${doing} — switch it from its popup (prefix $(_dev_cfg key_agent_switch))"
+                        else
+                            [[ -n "$tool_session" ]] && tmux kill-session -t "=${tool_session}" 2>/dev/null
+                            tmux set-option -w -t "=${grid_session}:${n}" @dev_ai_cmd "$(_dev_next_ai_tool "$cur_cmd")"
+                        fi
                     fi
+                    fetched=-1
                     ;;
                 quit) return 0 ;;
             esac
