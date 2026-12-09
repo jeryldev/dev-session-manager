@@ -28,6 +28,9 @@ DEV_RESERVED_NAMES=(a agent attach clean config grid h help k kill list ls reloa
 typeset -gA _DEV_CFG_ENV=(
     ai_cmd DEV_AI_CMD
     ai_args DEV_AI_ARGS
+    ai_args_claude DEV_AI_ARGS_CLAUDE
+    ai_args_agy DEV_AI_ARGS_AGY
+    ai_args_kimi DEV_AI_ARGS_KIMI
     ssh_key DEV_SSH_KEY
     home_dir DEV_HOME_DIR
     windows DEV_WINDOWS
@@ -253,6 +256,7 @@ _dev_show_prerequisites() {
     echo -e "${YELLOW}Optional tools:${NC}"
     _dev_check_optional claude  "AI popup: Prefix a"    "brew install claude-code"
     _dev_check_optional agy     "AI popup: Prefix A"    "Antigravity CLI"
+    _dev_check_optional kimi    "AI popup: Prefix A"    "https://www.kimi.com/code"
     _dev_check_optional kb      "Kanban popup: Prefix k" "brew install jeryldev/tap/kb"
     _dev_check_optional lazygit "Git popup: Prefix g"   "brew install lazygit"
 
@@ -609,8 +613,8 @@ _dev_agent_generation() {
 # Moves a conversation key to its next generation, so the id derived from it
 # is new: used by `dev agent reset` and `dev grid kill --fresh`. With --fresh
 # it also leaves a mark the next grid build turns into @dev_agent_fresh: the
-# kill takes the tab's own options with it, and agy resumes by --continue, not
-# by id.
+# kill takes the tab's own options with it, and agy and kimi resume by
+# --continue, not by id.
 _dev_agent_next_generation() {
     local file="$(_dev_agent_generation_file "$1")"
     mkdir -p "${file:h}" || return 1
@@ -1389,7 +1393,8 @@ _dev_agent_doing() {
     case "$1" in
         working) print -r -- "is working" ;;
         waiting) print -r -- "is waiting for an answer" ;;
-        # Only Claude's screen is read: another tool's agent may be mid-turn.
+        # claude, agy and kimi screens are read; for any other tool a running
+        # agent may be mid-turn.
         unknown) print -r -- "is running, and dev cannot tell whether it is busy" ;;
     esac
 }
@@ -1628,7 +1633,7 @@ dev() {
             echo -e "  ${BLUE}dev agent reset <t>${NC} Tab t's next agent starts a new conversation, flags cleared (--cmd <tool> --force)"
             echo -e "  ${BLUE}dev agent history <t>${NC} Tab t's conversations, newest first, each with its claude --resume"
             echo -e "  ${BLUE}dev agent resume <t>${NC} Tab t goes back to an earlier conversation and keeps it ([id] --force)"
-            echo -e "  ${BLUE}dev agent switch <t>${NC} Switch tab t's AI tool (claude / agy)"
+            echo -e "  ${BLUE}dev agent switch <t>${NC} Switch tab t's AI tool (claude / agy / kimi)"
             echo -e "  ${BLUE}dev agent dashboard${NC} The prefix O dashboard, in this terminal"
             echo -e "  ${BLUE}dev grid${NC}           One tab per git worktree of this repo"
             echo -e "                     (--filter <text>  --limit <1-9>  --session <name>)"
@@ -1664,7 +1669,7 @@ dev() {
             echo -e "${YELLOW}Popup keybindings (inside tmux):${NC}"
             local conflicts="$(_dev_text_get -g @dev_key_conflicts)" setting k label held
             for setting label in key_agent "AI assistant ($(_dev_cfg ai_cmd))" \
-                    key_agent_switch "Switch this tab's AI tool (claude / agy)" key_kb "Kanban board (kb)" \
+                    key_agent_switch "Switch this tab's AI tool (claude / agy / kimi)" key_kb "Kanban board (kb)" \
                     key_git "Git UI (lazygit)" key_term "Terminal (shell)" key_new "New branch as a grid tab" \
                     key_coordinator "Grid coordinator agent" key_overview "Dashboard: every tab, its agent's state" \
                     key_remove "Remove this tab's worktree (asks first)" \
@@ -1983,7 +1988,7 @@ dev() {
             echo ""
             echo -e "${YELLOW}Dev popups and grid keys (default keys; dev help shows yours):${NC}"
             echo -e "  ${BLUE}Prefix a${NC}          AI assistant popup (/exit stops it; prefix a resumes it)"
-            echo -e "  ${BLUE}Prefix A${NC}          Switch this tab's AI tool (claude / agy)"
+            echo -e "  ${BLUE}Prefix A${NC}          Switch this tab's AI tool (claude / agy / kimi)"
             echo -e "  ${BLUE}Prefix k${NC}          Kanban board popup"
             echo -e "  ${BLUE}Prefix g${NC}          Git UI popup"
             echo -e "  ${BLUE}Prefix j${NC}          Terminal popup"
@@ -2219,7 +2224,7 @@ _dev_agent_cfg() {
 
 _dev_publish_config() {
     local key value
-    for key in ai_cmd ai_args ssh_key agent_launch_cmd; do
+    for key in ai_cmd ai_args ai_args_claude ai_args_agy ai_args_kimi ssh_key agent_launch_cmd; do
         value="$(_dev_cfg "$key")"
         if [[ -n "$value" ]]; then
             _dev_text_set -g "@dev_cfg_${key}" "$value"
@@ -2227,6 +2232,19 @@ _dev_publish_config() {
             tmux set-option -gu "@dev_cfg_${key}" 2>/dev/null
         fi
     done
+}
+
+# The AI tools prefix A and the dashboard's t cycle a tab through, in order.
+# Any other tool (codex, aider, ...) still works as ai_cmd; the cycle from an
+# unlisted tool starts again at the default.
+typeset -ga _DEV_AI_TOOLS=(claude agy kimi)
+
+_dev_next_ai_tool() {
+    local cur="${1:t}" i
+    for (( i = 1; i <= ${#_DEV_AI_TOOLS}; i++ )); do
+        [[ "${_DEV_AI_TOOLS[i]}" == "$cur" ]] && { print -r -- "${_DEV_AI_TOOLS[$(( i % ${#_DEV_AI_TOOLS} + 1 ))]}"; return; }
+    done
+    print -r -- "${_DEV_AI_TOOLS[1]}"
 }
 
 # The shell command that starts a pane's agent, built here in zsh so every
@@ -2249,9 +2267,14 @@ _dev_agent_command() {
     fi
     ai_cmd="$(tmux display-message -p -t "$pane" '#{@dev_ai_cmd}')"
     [[ -n "$ai_cmd" ]] || ai_cmd="$(_dev_agent_cfg ai_cmd)"
-    local ai_args="$(_dev_agent_cfg ai_args)"
+    # Flags for this one tool (ai_args_kimi, ...) beat the global ai_args, which
+    # beat the built-in default: flags set for one tool no longer have to leak
+    # into every other tool a tab switches to.
+    local ai_args="$(_dev_agent_cfg "ai_args_${ai_cmd:t}")"
+    [[ -z "$ai_args" ]] && ai_args="$(_dev_agent_cfg ai_args)"
     [[ -z "$ai_args" && "${ai_cmd:t}" == claude ]] && ai_args="--enable-auto-mode"
     [[ -z "$ai_args" && "${ai_cmd:t}" == agy ]] && ai_args="--mode auto"
+    [[ -z "$ai_args" && "${ai_cmd:t}" == kimi ]] && ai_args="--auto"
     # Flags given to `dev agent start <ws> -- ...` for this workspace.
     local extra="$(_dev_text_get -w -t "$pane" @dev_agent_args)"
     ai_args="${ai_args}${extra:+ $extra}"
@@ -2284,7 +2307,7 @@ _dev_agent_command() {
             # if starting the conversation fails too.
             local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"
             out+="$base --resume ${(qq)sid} 2>${(qq)err} || $base --session-id ${(qq)sid} || cat ${(qq)err} >&2"
-        elif [[ "${ai_cmd:t}" == agy && -n "$sid" && -z "$(tmux display-message -p -t "$pane" '#{@dev_agent_fresh}')" ]]; then
+        elif [[ "${ai_cmd:t}" == (agy|kimi) && -n "$sid" && -z "$(tmux display-message -p -t "$pane" '#{@dev_agent_fresh}')" ]]; then
             local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"
             out+="$base --continue 2>${(qq)err} || $base || cat ${(qq)err} >&2"
         else
@@ -2428,7 +2451,7 @@ _dev_binding_signature() {
     local key parts="${DEV_VERSION}|${_DEV_BINDINGS_REV}|${DEV_SCRIPT}|${SHELL}"
     _dev_has_command kb && parts+="|kb"
     _dev_has_command lazygit && parts+="|lazygit"
-    for key in ai_cmd ai_args ssh_key agent_launch_cmd key_agent key_agent_switch key_term key_kb key_git key_new key_coordinator key_overview key_remove key_close; do
+    for key in ai_cmd ai_args ai_args_claude ai_args_agy ai_args_kimi ssh_key agent_launch_cmd key_agent key_agent_switch key_term key_kb key_git key_new key_coordinator key_overview key_remove key_close; do
         parts+="|$(_dev_cfg "$key")"
     done
     print -r -- "$parts"
@@ -2536,12 +2559,14 @@ _dev_setup_popup_keybindings() {
 # ─── Workspace agents: dev agent start / send / status ───
 
 # What an agent's screen says it is doing: working, idle, waiting or unknown.
-# Read from claude 2.1.286's own screens (tests/fixtures/agent-screens); a
-# screen that matches none is unknown, never a guessed idle. Byte patterns, so
-# the multibyte spinner glyph matches in any locale.
+# Read from claude 2.1.286's and kimi 2.9.1's own screens
+# (tests/fixtures/agent-screens); a screen that matches none is unknown, never
+# a guessed idle. Byte patterns, so the multibyte spinner glyphs match in any
+# locale.
 _dev_agent_screen_state() {
     local screen="$(cat)"
-    if [[ "$screen" == *"Enter to confirm"* || "$screen" == *"needs approval for"* ]]; then
+    if [[ "$screen" == *"Enter to confirm"* || "$screen" == *"needs approval for"* ||
+          "$screen" == *"Trust and continue"* ]]; then
         print -r -- waiting
         return
     fi
@@ -2551,31 +2576,45 @@ _dev_agent_screen_state() {
         print -r -- unknown
         return
     fi
-    # The spinner is the last line above the input box: a glyph, then a
-    # capitalised word and an ellipsis ("✶ Julienning…"); the finished form
-    # ("✻ Cooked for 2s") has none. Only that line: a reply or a prompt in the
-    # transcript can have the same shape ("⏺ Done…").
+    # The spinner is the last line above the input box: for claude a glyph,
+    # then a capitalised word and an ellipsis ("✶ Julienning…", the finished
+    # "✻ Cooked for 2s" has none); for kimi a moon-phase glyph and a tip
+    # ("🌑 · Tip: ..."), gone once the turn is done. Only that line: a reply
+    # or a prompt in the transcript can have the same shape ("⏺ Done…").
     for (( i = box - 1; i >= 1; i-- )); do
         [[ -n "${lines[i]//[[:space:]]/}" ]] || continue
-        if [[ "${lines[i]}" =~ '^[^ ]{1,4} [A-Z][a-z]+…' ]]; then
-            print -r -- working
-        else
-            print -r -- idle
-        fi
+        local above="${lines[i]#"${lines[i]%%[![:space:]]*}"}"
+        case "$above" in
+            🌑*|🌒*|🌓*|🌔*|🌕*|🌖*|🌗*|🌘*)
+                print -r -- working ;;
+            *)
+                if [[ "$above" =~ '^[^ ]{1,4} [A-Z][a-z]+…' ]]; then
+                    print -r -- working
+                else
+                    print -r -- idle
+                fi ;;
+        esac
         return
     done
     print -r -- idle
 }
 
-# The line number where the input box's top rule (a rule, then the ❯ or › prompt)
-# starts, the last box on screen; 0 when there is none. A rule wider than the
-# pane wraps onto several lines.
+# The line number where the input box's top starts, the last box on screen;
+# 0 when there is none. Claude's and agy's box top is a rule (a run of ─, which
+# wraps onto several lines when wider than the pane) then the ❯ or › prompt;
+# kimi's is a rounded corner ╭ then the "│ >" prompt row.
 _dev_agent_screen_box() {
     local -a lines=("$@")
-    local i
+    local i top prompt
     for (( i = ${#lines} - 1; i >= 1; i-- )); do
-        if [[ "${lines[i]}" == ─* && ( "${lines[i+1]}" == ❯* || "${lines[i+1]}" == ›* ) ]]; then
+        top="${lines[i]#"${lines[i]%%[![:space:]]*}"}"
+        prompt="${lines[i+1]#"${lines[i+1]%%[![:space:]]*}"}"
+        if [[ "$top" == ─* && ( "$prompt" == ❯* || "$prompt" == ›* ) ]]; then
             while (( i > 1 )) && [[ "${lines[i-1]}" == ─* ]]; do (( i-- )); done
+            print -r -- "$i"
+            return
+        fi
+        if [[ "$top" == ╭* && "$prompt" == "│ >"* ]]; then
             print -r -- "$i"
             return
         fi
@@ -2583,13 +2622,14 @@ _dev_agent_screen_box() {
     print -r -- 0
 }
 
-# Claude's status line, below the input box, says how full the context is;
-# the same text in the transcript says nothing about it.
+# The agent's status line, below the input box, says how full the context is
+# (claude "ctx:42%", kimi "context: 42%"); the same text in the transcript
+# says nothing about it.
 _dev_agent_screen_ctx() {
     local -a lines=("${(@f)$(cat)}")
     local box="$(_dev_agent_screen_box "${lines[@]}")"
     (( box )) || return 0
-    [[ "${(F)lines[box+1,-1]}" =~ 'ctx:([0-9]+)%' ]] && print -r -- "${match[1]}"
+    [[ "${(F)lines[box+1,-1]}" =~ '(ctx|context): ?([0-9]+)%' ]] && print -r -- "${match[2]}"
 }
 
 # The first line of a question an agent is waiting on, for status and watch.
@@ -2805,7 +2845,7 @@ _dev_agent_reset() {
 # The tab goes back to one of its earlier conversations, and keeps it: every
 # later start, a reboot and a rebuilt grid resume that one, until a reset or
 # `dev grid kill --fresh` starts a new one. With no id, the one before the
-# current. Only claude takes a conversation id; agy resumes its last.
+# current. Only claude takes a conversation id; agy and kimi resume their last.
 _dev_agent_resume() {
     local ws="" id="" force=0
     while (( $# )); do
@@ -2968,13 +3008,12 @@ _dev_agent_switch() {
     label="$(_dev_window_label "$window_id" "$(tmux display-message -p -t "$window_id" '#{window_name}')")"
     cur="$(tmux display-message -p -t "$origin" '#{@dev_ai_cmd}')"
     [[ -n "$cur" ]] || cur="$(_dev_agent_cfg ai_cmd)"
-    alt=agy
-    [[ "${cur:t}" == agy ]] && alt=claude
+    alt="$(_dev_next_ai_tool "$cur")"
 
     if [[ -z "$choice" ]]; then
         if [[ -t 0 ]]; then
             print -r -- "AI tool for tab ${index} (${label}) — current: ${cur}"
-            print -n "Switch to [${alt}] (Enter for ${alt}, or type claude / agy / command; q to cancel): "
+            print -n "Switch to [${alt}] (Enter for ${alt}, or type ${(j: / :)_DEV_AI_TOOLS} / command; q to cancel): "
             read -r choice || return 0
             [[ "$choice" == (q|Q) ]] && return 0
             [[ -n "$choice" ]] || choice="$alt"
@@ -3025,8 +3064,10 @@ _dev_agent_switch() {
 # Whether a message reached the agent: its first characters are on screen,
 # and not only in the input box. claude (and agents like it) moves a submitted
 # line into the transcript and empties the prompt; text still on the last
-# `❯` line was typed but not taken. Agents without a ❯ prompt only need the
-# text to appear.
+# prompt line — `❯`/`›`, or kimi's "│ >" box row — was typed but not taken.
+# kimi echoes a submitted line into the transcript with `❯`, above the box, so
+# the echo confirms rather than hides delivery. Agents without a prompt line
+# only need the text to appear.
 _dev_agent_receipt_count() {
     local screen="$1" snippet="${2//[[:space:]]/}" line n=0
     for line in "${(@f)$(_dev_screen_unwrap "$screen")}"; do
@@ -3039,27 +3080,32 @@ _dev_agent_receipt() {
     local screen="$1" snippet="${2//[[:space:]]/}" before="${3:-0}" line last_prompt=""
     (( $(_dev_agent_receipt_count "$screen" "$2") > before )) || return 1
     for line in "${(@f)$(_dev_screen_unwrap "$screen")}"; do
-        [[ "$line" == (❯|›)* ]] && last_prompt="$line"
+        [[ "$line" == (❯|›)* || "$line" == "│>"* ]] && last_prompt="$line"
     done
     [[ "$last_prompt" != *"$snippet"* ]]
 }
 
 # The screen as logical lines, without spaces: claude wraps a long prompt
 # itself, onto lines indented by two spaces, with real line breaks that
-# capture-pane -J cannot join, and may drop the space it broke at.
+# capture-pane -J cannot join, and may drop the space it broke at. kimi wraps
+# inside its box, the rows starting with │ and the box ending with ╰.
 _dev_screen_unwrap() {
-    local line joined="" in_prompt=0
+    local line joined="" in_prompt=0 kimi_box=0
     local -a out
     for line in "${(@f)1}"; do
-        if (( in_prompt )) && [[ "$line" == "  "[^[:space:]]* ]]; then
+        if (( in_prompt )) && { [[ "$line" == "  "[^[:space:]]* ]] ||
+                { (( kimi_box )) && [[ "${line# }" == │* && "${line# }" != ╰* ]]; }; }; then
             joined+="${line//[[:space:]]/}"
             continue
         fi
         (( in_prompt )) && out+=("$joined")
-        if [[ "$line" == (❯|›)* ]]; then
-            in_prompt=1 joined="${line//[[:space:]]/}"
+        local stripped="${line#"${line%%[![:space:]]*}"}"
+        if [[ "$stripped" == (❯|›)* ]]; then
+            in_prompt=1 kimi_box=0 joined="${stripped//[[:space:]]/}"
+        elif [[ "$stripped" == "│ >"* ]]; then
+            in_prompt=1 kimi_box=1 joined="${stripped//[[:space:]]/}"
         else
-            in_prompt=0
+            in_prompt=0 kimi_box=0
             out+=("${line//[[:space:]]/}")
         fi
     done

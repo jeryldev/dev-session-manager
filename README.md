@@ -36,6 +36,7 @@ sudo dnf install tmux
 |------|-----------------|---------|
 | [Claude Code](https://github.com/anthropics/claude-code) | `prefix + a` (default) | `brew install claude-code` |
 | Antigravity CLI (`agy`) | `prefix + a` / `prefix + A` | Antigravity CLI |
+| [Kimi Code](https://www.kimi.com/code) (`kimi`) | `prefix + a` / `prefix + A` | Kimi Code CLI |
 | [kb](https://github.com/jeryldev/kb) | `prefix + k` | `brew install jeryldev/tap/kb` |
 | [lazygit](https://github.com/jesseduffield/lazygit) | `prefix + g` | `brew install lazygit` |
 
@@ -151,14 +152,16 @@ from its worktree path (Claude only; see [AI tool customization](#ai-tool-custom
 reset prints the `claude --resume <id>` that reopens it. `dev agent history <tab>` lists them all,
 and `dev agent resume <tab> [id]` makes one of them the tab's conversation again: every later start,
 a reboot and a rebuilt grid resume it, until the next reset or `dev grid kill --fresh` starts a new
-one. Only claude conversations have ids; an agy tab resumes its last conversation on its own.
+one. Only claude conversations have ids; an agy or kimi tab resumes its last conversation on its
+own.
 
 **Which conversation is which.** `dev agent status`, the dashboard, `dev grid kill --fresh` and
 `dev agent history` show each conversation's title (one given with `/rename` first, else Claude's
 own, else the first thing typed), the last thing typed in it, and when it last changed. They read
 the end of the file Claude keeps the
 conversation in, under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR`). That format is Claude's, not a
-published one: what dev cannot read there is left blank, never an error. agy tabs show none of it.
+published one: what dev cannot read there is left blank, never an error. agy and kimi tabs show none
+of it.
 
 `watch` runs `watch_cmd` (or `DEV_WATCH_CMD`) at each heartbeat and passes its output through, so a
 repo can add its own checks — CI or review status, say.
@@ -316,7 +319,7 @@ Persistent popup windows for AI coding, kanban boards, git management, and a scr
 | Keybinding | Popup | Tool |
 |------------|-------|------|
 | `prefix + a` | AI coding assistant | claude (configurable per tab or globally) |
-| `prefix + A` | Switch this tab's AI tool | toggles between claude and agy (or custom tool) |
+| `prefix + A` | Switch this tab's AI tool | cycles claude, agy and kimi (or a custom tool) |
 | `prefix + k` | Kanban board | kb |
 | `prefix + g` | Git UI | lazygit |
 | `prefix + j` | Terminal | `$SHELL` (zsh fallback) |
@@ -388,13 +391,13 @@ Changing directories with `cd` does not affect which session you get. The sessio
 
 ### AI tool customization
 
-The AI popup uses `claude` by default. To switch a single tab between `claude` and `agy` (Antigravity CLI) without changing your default:
+The AI popup uses `claude` by default. To switch a single tab between `claude`, `agy` (Antigravity CLI) and `kimi` (Kimi Code) without changing your default:
 
-- Press `prefix + A` inside the tab (or its popup) to open the AI tool switcher popup; press Enter to toggle between `claude` and `agy` and immediately open the new agent popup.
+- Press `prefix + A` inside the tab (or its popup) to open the AI tool switcher popup; press Enter to move to the next tool in the cycle and immediately open the new agent popup, or type a tool name.
 - Press `t` on the selected tab inside the `prefix + O` dashboard.
-- Pass `--cmd agy` (or `--cmd claude`) to `dev agent start <tab> --cmd agy` or `dev agent reset <tab> --cmd agy`.
+- Pass `--cmd agy` (or `--cmd claude`, `--cmd kimi`) to `dev agent start <tab> --cmd agy` or `dev agent reset <tab> --cmd agy`.
 
-To change the global default, use `dev config set ai_cmd <tool>` (or `DEV_AI_CMD`). By default `--enable-auto-mode` is added for `claude` and `--mode auto` is added for `agy`. Earlier versions also ran `ssh-add ~/.ssh/id_ed25519` silently before the tool; set `ssh_key` if you relied on that.
+To change the global default, use `dev config set ai_cmd <tool>` (or `DEV_AI_CMD`). By default `--enable-auto-mode` is added for `claude`, `--mode auto` is added for `agy` and `--auto` is added for `kimi`. Earlier versions also ran `ssh-add ~/.ssh/id_ed25519` silently before the tool; set `ssh_key` if you relied on that.
 
 Supported tools:
 
@@ -402,11 +405,18 @@ Supported tools:
 |------|------------|
 | [Claude Code](https://github.com/anthropics/claude-code) | `claude` (default) |
 | Antigravity CLI | `agy` |
+| [Kimi Code](https://www.kimi.com/code) | `kimi` |
 | [OpenAI Codex](https://github.com/openai/codex) | `codex` |
 | [Aider](https://github.com/paul-gauthier/aider) | `aider` |
 
-Any terminal tool works as `ai_cmd` (one word; flags in `ai_args`), and through it any model that tool
-can reach. Both `claude` and `agy` have first-class support for resuming a tab's conversation (`--resume` / `--session-id` for `claude`, `--continue` for `agy`), screen state detection (`working`, `idle`, `waiting`, and context percentage in `dev agent status`, `watch`, and the dashboard), and automatic default flags (`--enable-auto-mode` for `claude`, `--mode auto` for `agy`).
+Any terminal tool works as `ai_cmd` (one word; flags in `ai_args`, or `ai_args_<tool>` for flags
+that apply to one tool only), and through it any model that tool can reach. `claude`, `agy` and
+`kimi` have first-class support for resuming a tab's conversation (`--resume` / `--session-id` for
+`claude`, `--continue` for `agy` and `kimi`), screen state detection (`working`, `idle`, `waiting`,
+and context percentage in `dev agent status`, `watch`, and the dashboard), and automatic default
+flags (`--enable-auto-mode` for `claude`, `--mode auto` for `agy`, `--auto` for `kimi`). Other
+tools run without default flags, resume or state detection: their tabs report `unknown`, and
+closing or switching them always asks first.
 
 ## Configuration
 
@@ -428,7 +438,8 @@ variable overrides the file for as long as it is set.
 | `home_dir` | `DEV_HOME_DIR` | `~/code` | Base directory for `dev <name>` windows |
 | `windows` | `DEV_WINDOWS` | `editor,server,test,shell` | Windows `dev <name>` creates |
 | `ai_cmd` | `DEV_AI_CMD` | `claude` | AI tool for `prefix + a` (one word) |
-| `ai_args` | `DEV_AI_ARGS` | `--enable-auto-mode` for claude, `--mode auto` for agy, none otherwise | Flags for the AI tool |
+| `ai_args` | `DEV_AI_ARGS` | `--enable-auto-mode` for claude, `--mode auto` for agy, `--auto` for kimi, none otherwise | Flags for the AI tool |
+| `ai_args_claude`, `ai_args_agy`, `ai_args_kimi` | `DEV_AI_ARGS_CLAUDE`, `DEV_AI_ARGS_AGY`, `DEV_AI_ARGS_KIMI` | unset | Flags for one tool only; override `ai_args`, so a switch to another tool never inherits them |
 | `ssh_key` | `DEV_SSH_KEY` | unset | Key to `ssh-add` before the AI tool starts |
 | `key_agent`, `key_agent_switch`, `key_term`, `key_git`, `key_kb`, `key_new`, `key_coordinator`, `key_overview`, `key_remove`, `key_close` | `DEV_KEY_AGENT`, `DEV_KEY_AGENT_SWITCH`, … | `a`, `A`, `j`, `g`, `k`, `N`, `S`, `O`, `X`, `W` | Popup and grid keys (after `prefix`) |
 | `agent_launch_cmd` | `DEV_AGENT_LAUNCH_CMD` | unset | Start grid agents with your own command; `{ws}`, `{path}`, `{sid}` are filled in |

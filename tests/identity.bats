@@ -203,6 +203,44 @@ agent_command() {
     [[ "$output" != *"--mode auto"* ]]
 }
 
+@test "a grid tab's kimi resumes with --continue, or starts fresh with --auto" {
+    grid_with_feat
+    export DEV_AI_CMD=kimi
+    agent_command "$(pane_of '=dev-myrepo-grid:2')"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"kimi --auto --continue 2>"*"|| kimi --auto || cat "* ]]
+}
+
+@test "outside a grid kimi runs with --auto and no --continue" {
+    start_isolated_server dev-plain
+    export DEV_AI_CMD=kimi
+    agent_command "$(pane_of '=dev-plain:')"
+    [[ "$output" == *"kimi --auto"* ]]
+    [[ "$output" != *"--continue"* ]]
+}
+
+@test "DEV_AI_ARGS replaces kimi's default --auto" {
+    start_isolated_server dev-plain
+    export DEV_AI_CMD=kimi
+    export DEV_AI_ARGS="--yolo"
+    agent_command "$(pane_of '=dev-plain:')"
+    [[ "$output" == *"kimi --yolo"* ]]
+    [[ "$output" != *"--auto"* ]]
+}
+
+@test "ai_args_<tool> beats the global ai_args, which still covers the other tools" {
+    start_isolated_server dev-plain
+    export DEV_AI_ARGS="--global-flag"
+    export DEV_AI_ARGS_KIMI="--yolo"
+    export DEV_AI_CMD=kimi
+    agent_command "$(pane_of '=dev-plain:')"
+    [[ "$output" == *"kimi --yolo"* ]]
+    [[ "$output" != *"--global-flag"* ]]
+    export DEV_AI_CMD=claude
+    agent_command "$(pane_of '=dev-plain:')"
+    [[ "$output" == *"claude --global-flag"* ]]
+}
+
 @test "DEV_AI_ARGS replaces the default flags" {
     # US-12.3
     start_isolated_server dev-plain

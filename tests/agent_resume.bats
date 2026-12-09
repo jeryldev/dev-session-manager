@@ -173,6 +173,16 @@ running() {
     [ "$(sid 2)" = "$current" ]
 }
 
+@test "a kimi tab is refused: kimi keeps no conversation ids dev can use" {
+    agent_cmd reset 2 --cmd kimi
+    agent_cmd reset 2 --cmd kimi
+    local current; current="$(sid 2)"
+    agent_cmd resume 2
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"kimi"* ]]
+    [ "$(sid 2)" = "$current" ]
+}
+
 @test "resume leaves the other tabs alone" {
     local one; one="$(sid 1)"
     agent_cmd reset 2

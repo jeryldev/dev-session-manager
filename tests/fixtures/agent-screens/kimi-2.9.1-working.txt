@@ -1,0 +1,50 @@
+
+
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │                                                                                                                                                                                                    │
+ │  ▐█▛█▛█▌  Welcome to Kimi Code!                                                                                                                                                                    │
+ │  ▐█████▌  Send /help for help information.                                                                                                                                                         │
+ │                                                                                                                                                                                                    │
+ │  Directory: /private/tmp/kimi-probe-cwd                                                                                                                                                            │
+ │  Session:   session_5eebe1b5-d913-4976-8a0f-cf7c940797ac                                                                                                                                           │
+ │  Model:     K2.8 Preview                                                                                                                                                                           │
+ │  Version:   2.9.1                                                                                                                                                                                  │
+ │                                                                                                                                                                                                    │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ✦ Kimi K3.1 Pro is ready - use the model in a fresh session for the best results
+   Standard: Plus/Moderato and above; Highspeed: Pro/Allegretto and above
+
+   No session yet — one will be created on your first message.
+   tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf and restart tmux.
+
+ ❯ Count from 1 to 80, one number per line, no other text.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  🌑 · Tip: /plugins: manage plugins — try the "Kimi Datasource" for reliable financial, economic, and academic data
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ >                                                                                                                                                                                                  │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ K2.8 Preview thinking: max  /private/tmp/kimi-probe-cwd                                                                                                                           /help: show commands
+                                                                                                                                                                                     context: 0% (0/1M)

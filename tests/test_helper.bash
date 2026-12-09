@@ -43,7 +43,8 @@ isolate_tmux() {
     mkdir -p "$BATS_TEST_TMPDIR/stub-bin"
     printf '#!/bin/sh\necho "stub claude $*"\nexec sleep 600\n' > "$BATS_TEST_TMPDIR/stub-bin/claude"
     printf '#!/bin/sh\necho "stub agy $*"\nexec sleep 600\n' > "$BATS_TEST_TMPDIR/stub-bin/agy"
-    chmod +x "$BATS_TEST_TMPDIR/stub-bin/claude" "$BATS_TEST_TMPDIR/stub-bin/agy"
+    printf '#!/bin/sh\necho "stub kimi $*"\nexec sleep 600\n' > "$BATS_TEST_TMPDIR/stub-bin/kimi"
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/claude" "$BATS_TEST_TMPDIR/stub-bin/agy" "$BATS_TEST_TMPDIR/stub-bin/kimi"
     case ":$PATH:" in *":$BATS_TEST_TMPDIR/stub-bin:"*) ;; *) export PATH="$BATS_TEST_TMPDIR/stub-bin:$PATH" ;; esac
 
     command -v tmux &>/dev/null || return 0

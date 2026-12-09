@@ -111,6 +111,25 @@ classify_edited() {
     [ "$output" = "12" ]
 }
 
+@test "kimi screens classify as working, idle, waiting, and report context percentage" {
+    classify kimi-2.9.1-working.txt
+    [ "$output" = "working" ]
+    classify kimi-2.9.1-idle.txt
+    [ "$output" = "idle" ]
+    classify kimi-2.9.1-waiting-trust.txt
+    [ "$output" = "waiting" ]
+    run zsh -c 'source "$1" 2>/dev/null; _dev_agent_screen_ctx < "$2"' _ "$DEV_ZSH" "$FIXTURES/kimi-2.9.1-idle.txt" </dev/null
+    [ "$output" = "0" ]
+}
+
+@test "the tool cycle is claude, agy, kimi, then claude again; an unlisted tool restarts it" {
+    run zsh -c 'source "$1" 2>/dev/null; _dev_next_ai_tool claude; _dev_next_ai_tool agy; _dev_next_ai_tool kimi; _dev_next_ai_tool codex' _ "$DEV_ZSH" </dev/null
+    [ "${lines[0]}" = "agy" ]
+    [ "${lines[1]}" = "kimi" ]
+    [ "${lines[2]}" = "claude" ]
+    [ "${lines[3]}" = "claude" ]
+}
+
 # ─── dev agent start (US-24) ───
 
 @test "dev agent start creates the agent prefix a would open" {
@@ -822,6 +841,23 @@ press_agent_key_in_tab2() {
     [[ "$(agent_sessions)" == "ai-${ws2}-agy|ai|${ws2}" ]]
     tab2_agent_command
     [[ "$output" == *"agy --mode auto"* ]]
+    local pane1; pane1="$(tmux display-message -p -t '=dev-myrepo-grid:1' '#{pane_id}')"
+    run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane1" </dev/null
+    [[ "$output" == *"claude --enable-auto-mode"* ]]
+}
+
+@test "dev agent start --cmd kimi sets the tab's tool to kimi while other tabs stay on claude" {
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    printf '#!/bin/sh\nexec sleep 600\n' > "$BATS_TEST_TMPDIR/bin/kimi"
+    chmod +x "$BATS_TEST_TMPDIR/bin/kimi"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    grid_with_feat
+    agent_cmd "$REPO" start 2 --cmd kimi
+    [ "$status" -eq 0 ]
+    local ws2; ws2="$(tmux show-options -w -t '=dev-myrepo-grid:2' -qv @dev_ws_id)"
+    [[ "$(agent_sessions)" == "ai-${ws2}-kimi|ai|${ws2}" ]]
+    tab2_agent_command
+    [[ "$output" == *"kimi --auto"* ]]
     local pane1; pane1="$(tmux display-message -p -t '=dev-myrepo-grid:1' '#{pane_id}')"
     run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane1" </dev/null
     [[ "$output" == *"claude --enable-auto-mode"* ]]

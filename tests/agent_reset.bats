@@ -132,6 +132,19 @@ running() {
     [[ "$output" == *"agy --mode auto --continue"* ]]
 }
 
+@test "after reset, a kimi tab starts fresh without --continue once, then resumes with --continue" {
+    unset DEV_AGENT_LAUNCH_CMD
+    agent_cmd reset 2 --cmd kimi
+    local pane; pane="$(tmux display-message -p -t '=dev-myrepo-grid:2' '#{pane_id}')"
+    run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane" </dev/null
+    [[ "$output" == *"kimi --auto"* ]]
+    [[ "$output" != *"--continue"* ]]
+    # Once _dev_agent_exec marks the start, @dev_agent_fresh is cleared so later starts resume.
+    tmux set-option -w -t '=dev-myrepo-grid:2' -u @dev_agent_fresh
+    run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane" </dev/null
+    [[ "$output" == *"kimi --auto --continue"* ]]
+}
+
 # ─── dev grid kill --fresh ───
 
 grid_kill() {
@@ -183,6 +196,24 @@ grid_kill() {
     local pane; pane="$(tmux display-message -p -t '=dev-myrepo-grid:2' '#{pane_id}')"
     run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane" </dev/null
     [[ "$output" == *"agy"* ]]
+    [[ "$output" != *"--continue"* ]]
+    # Once started, a later grid resumes again.
+    tmux kill-session -t '=dev-myrepo-grid'
+    run_grid "$REPO"
+    pane="$(tmux display-message -p -t '=dev-myrepo-grid:2' '#{pane_id}')"
+    run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane" </dev/null
+    [[ "$output" == *"--continue"* ]]
+}
+
+@test "after grid kill --fresh, a kimi tab starts without --continue once" {
+    unset DEV_AGENT_LAUNCH_CMD
+    export DEV_AI_CMD=kimi
+    grid_kill --fresh
+    [ "$status" -eq 0 ]
+    run_grid "$REPO"
+    local pane; pane="$(tmux display-message -p -t '=dev-myrepo-grid:2' '#{pane_id}')"
+    run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane" </dev/null
+    [[ "$output" == *"kimi"* ]]
     [[ "$output" != *"--continue"* ]]
     # Once started, a later grid resumes again.
     tmux kill-session -t '=dev-myrepo-grid'
