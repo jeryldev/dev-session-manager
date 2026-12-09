@@ -573,7 +573,7 @@ _dev_grid_select() {
     local exclude="$(git -C "$repo" rev-parse --git-path info/exclude)"
     [[ "$exclude" == /* ]] || exclude="${repo}/${exclude}"
     mkdir -p "${exclude:h}"
-    grep -qx '.dev-grid' "$exclude" 2>/dev/null || print -r -- '.dev-grid' >> "$exclude"
+    grep -qxF '.dev-grid' "$exclude" 2>/dev/null || print -r -- '.dev-grid' >> "$exclude"
     echo -e "${GREEN}✓ Saved to ${repo}/.dev-grid${NC}" >&2
 }
 
@@ -696,9 +696,12 @@ _dev_jsonl_last() {
 # lines as from the user that nobody typed: notices and a summary after
 # compaction (marked), a slash command and its output (in tags), an
 # interruption (in brackets), tool results (not text). Those are skipped.
+# The first prompt is near the top, so only the first 4 MB are read: a long
+# conversation passes a gigabyte, and macOS grep takes seconds to read that.
 _dev_jsonl_first_prompt() {
     local line text
-    grep -a -F -e '"role":"user","content":"' -e '"role":"user","content":[{"type":"text","text":"' "$1" 2>/dev/null \
+    head -c 4194304 "$1" 2>/dev/null \
+        | grep -a -F -e '"role":"user","content":"' -e '"role":"user","content":[{"type":"text","text":"' \
         | grep -a -v -F -e '"isMeta":true' -e '"isCompactSummary":true' \
         | while IFS= read -r line; do
             line="${line#*\"role\":\"user\",\"content\":}"
@@ -3080,6 +3083,10 @@ _dev_agent_send() {
     local text="${(j: :)words}"
     if [[ -z "$ws" || ( -z "$file" && -z "$text" ) ]]; then
         echo -e "${RED}Usage: dev agent send <tab|label|path> (--file <brief> | <text>) [--no-confirm] [--timeout <s>] [--force]${NC}"
+        return 1
+    fi
+    if [[ "$timeout" != <-> ]]; then
+        echo -e "${RED}Error: --timeout takes seconds, not '${timeout}'${NC}"
         return 1
     fi
     local repo grid_session index session
