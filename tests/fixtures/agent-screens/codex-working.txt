@@ -1,0 +1,9 @@
+› test
+
+• Working (0s • esc to interrupt)
+
+─────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+─────────────────────────────────────────────────────────────
+  gpt-5 default · /tmp/probe · test
+  ← for agents · ? for shortcuts

@@ -5,7 +5,7 @@ A lightweight zsh utility for quickly bootstrapping tmux development sessions wi
 ## Features
 
 - **Workspace grid**: `dev` inside a git repo opens one tab per worktree, so each branch gets its own window and its own AI popup
-- **Agents per tab**: each tab's AI agent resumes its conversation after `/exit` or a reboot; `prefix + 1`-`9` inside one hops to another tab's agent
+- **Agents per tab**: choose Claude, agy, Kimi or Codex for each tab and use `prefix + 1`–`9` inside a popup to reach another tab's agent
 - **Coordinator and dashboard**: one agent per grid that briefs the others, and a live tree of every tab's agent state
 - **Quick session creation**: `dev myproject` creates a 4-window tmux session
 - **Configurable windows**: editor, server, test, shell by default; set `DEV_WINDOWS` to change them
@@ -37,6 +37,7 @@ sudo dnf install tmux
 | [Claude Code](https://github.com/anthropics/claude-code) | `prefix + a` (default) | `brew install claude-code` |
 | Antigravity CLI (`agy`) | `prefix + a` / `prefix + A` | Antigravity CLI |
 | [Kimi Code](https://www.kimi.com/code) (`kimi`) | `prefix + a` / `prefix + A` | Kimi Code CLI |
+| [OpenAI Codex](https://github.com/openai/codex) (`codex`) | `prefix + a` / `prefix + A` | Codex CLI |
 | [kb](https://github.com/jeryldev/kb) | `prefix + k` | `brew install jeryldev/tap/kb` |
 | [lazygit](https://github.com/jesseduffield/lazygit) | `prefix + g` | `brew install lazygit` |
 
@@ -114,7 +115,7 @@ dev grid kill --fresh   # the same, and the next `dev` starts every tab's agent 
 `dev grid close` (with no tab: the one it is run in; `prefix + W` in the tab) is for a worktree you
 are not using right now, and `dev grid sync` brings the tab back. An agent that is working or waiting
 for an answer would stop mid-turn, so that tab needs a `y` first, or `--force` from a script. So does
-one whose state dev cannot read, which is every tool but Claude (see below). Closing a tab with tmux's
+one whose state dev cannot read. Closing a tab with tmux's
 own `prefix + &` leaves its popups running; `dev clean` removes them.
 
 ### Agents in a grid
@@ -131,7 +132,7 @@ dev agent start 2 -- --model opus        # flags for tab 2's agent, kept for its
 dev agent send 2 "run the tests"         # typed, submitted, and confirmed to have arrived
 dev agent send 2 --file brief.md         # long briefs go by file; one short line points at it
                               # never typed into a question the agent is asking, nor into a claude,
-                              # agy or kimi screen dev cannot read (--force to type anyway)
+                              # agy, kimi or codex screen dev cannot read (--force to type anyway)
 dev agent watch --notify      # one line per change (working → waiting, idle, dead, unknown), a
                               # heartbeat every 30 min, and a last line when it stops; --json too
 dev agent reset 2             # tab 2's next agent starts a new conversation, without saved flags
@@ -156,16 +157,15 @@ from its worktree path (Claude only; see [AI tool customization](#ai-tool-custom
 reset prints the `claude --resume <id>` that reopens it. `dev agent history <tab>` lists them all,
 and `dev agent resume <tab> [id]` makes one of them the tab's conversation again: every later start,
 a reboot and a rebuilt grid resume it, until the next reset or `dev grid kill --fresh` starts a new
-one. Only claude conversations have ids; an agy or kimi tab resumes its last conversation on its
-own.
+one. Dev tracks conversation IDs for Claude only. An agy or Kimi tab resumes its last conversation.
+Codex starts a new session after `/exit`. Use `prefix + d` to leave a Codex session running.
 
 **Which conversation is which.** `dev agent status`, the dashboard, `dev grid kill --fresh` and
 `dev agent history` show each conversation's title (one given with `/rename` first, else Claude's
 own, else the first thing typed), the last thing typed in it, and when it last changed. They read
 the end of the file Claude keeps the
 conversation in, under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR`). That format is Claude's, not a
-published one: what dev cannot read there is left blank, never an error. agy and kimi tabs show none
-of it.
+published one: what dev cannot read there is left blank, never an error. Tabs using other tools leave these fields blank.
 
 `watch` runs `watch_cmd` (or `DEV_WATCH_CMD`) at each heartbeat and passes its output through, so a
 repo can add its own checks — CI or review status, say.
@@ -323,7 +323,7 @@ Persistent popup windows for AI coding, kanban boards, git management, and a scr
 | Keybinding | Popup | Tool |
 |------------|-------|------|
 | `prefix + a` | AI coding assistant | claude (configurable per tab or globally) |
-| `prefix + A` | Switch this tab's AI tool | cycles claude, agy and kimi (or a custom tool) |
+| `prefix + A` | Switch this tab's AI tool | `claude` → `agy` → `kimi` → `codex` → `claude`, or type a custom command name |
 | `prefix + k` | Kanban board | kb |
 | `prefix + g` | Git UI | lazygit |
 | `prefix + j` | Terminal | `$SHELL` (zsh fallback) |
@@ -395,13 +395,18 @@ Changing directories with `cd` does not affect which session you get. The sessio
 
 ### AI tool customization
 
-The AI popup uses `claude` by default. To switch a single tab between `claude`, `agy` (Antigravity CLI) and `kimi` (Kimi Code) without changing your default:
+The default is `claude`. **To use Codex in one tab**, press your tmux prefix (for example, Ctrl-P),
+then Shift-A. Type `codex` and press Enter. The popup opens immediately. Detach with `prefix + d`
+and return to that same running session with `prefix + a`.
 
-- Press `prefix + A` inside the tab (or its popup) to open the AI tool switcher popup; press Enter to move to the next tool in the cycle and immediately open the new agent popup, or type a tool name.
-- Press `t` on the selected tab inside the `prefix + O` dashboard.
-- Pass `--cmd agy` (or `--cmd claude`, `--cmd kimi`) to `dev agent start <tab> --cmd agy` or `dev agent reset <tab> --cmd agy`.
+- In the switcher, Enter accepts the next tool in the cycle. You can also type any command name.
+- In the `prefix + O` dashboard, press `t` to cycle the selected tab's tool, then `a` to open it.
+- From the shell, use `dev agent switch 2 codex` for tab 2, or `dev agent start 2 --cmd codex`
+  if the tab has no running agent. Switching away from a busy agent asks before stopping it.
 
-To change the global default, use `dev config set ai_cmd <tool>` (or `DEV_AI_CMD`). By default `--enable-auto-mode` is added for `claude`, `--mode auto` is added for `agy` and `--auto` is added for `kimi`. Earlier versions also ran `ssh-add ~/.ssh/id_ed25519` silently before the tool; set `ssh_key` if you relied on that.
+To change the default for all tabs without an override, run `dev config set ai_cmd codex`.
+Use `dev config unset ai_cmd` to restore the built-in default. The CLI must be on tmux's PATH.
+If you relied on earlier versions running `ssh-add ~/.ssh/id_ed25519`, set `ssh_key` explicitly.
 
 Supported tools:
 
@@ -413,16 +418,18 @@ Supported tools:
 | [OpenAI Codex](https://github.com/openai/codex) | `codex` |
 | [Aider](https://github.com/paul-gauthier/aider) | `aider` |
 
-Any terminal tool works as `ai_cmd` (one word, a command name or path: letters, digits and
-`. _ - + / ~`; flags in `ai_args`, or `ai_args_<tool>` for flags
-that apply to one tool only), and through it any model that tool can reach. `claude`, `agy` and
-`kimi` have first-class support for resuming a tab's conversation (`--resume` / `--session-id` for
-`claude`, `--continue` for `agy` and `kimi`, which start a new conversation only when there is
-nothing to continue, never after a session that exits with an error), screen state detection (`working`, `idle`, `waiting`,
-and context percentage in `dev agent status`, `watch`, and the dashboard), and automatic default
-flags (`--enable-auto-mode` for `claude`, `--mode auto` for `agy`, `--auto` for `kimi`). Other
-tools run without default flags, resume or state detection: their tabs report `unknown`, and
-closing or switching them always asks first.
+Use a single command name or path for `ai_cmd` (letters, digits and `. _ - + / ~`). Put flags in
+`ai_args` or a tool-specific setting such as `dev config set ai_args_codex --no-alt-screen`.
+Extra flags from `dev agent start 2 -- ...` stay with that tab's chosen tool until replaced or reset.
+
+The manager launches `codex` with its own defaults. After `/exit`, use `codex resume` in your
+workspace to pick a previous conversation. In grid tabs, Claude uses `--resume` or `--session-id`,
+and agy and Kimi use `--continue`. These three tools retry with a new conversation if resuming
+fails during startup.
+
+Status, watch and the dashboard recognize working, idle and waiting screens for all four tools.
+An unfamiliar screen shows as `unknown`. For these tools, `dev agent send` requires `--force` on
+an unknown or waiting screen. Context usage appears when the tool displays a recognized percentage.
 
 ## Configuration
 
@@ -445,7 +452,7 @@ variable overrides the file for as long as it is set.
 | `windows` | `DEV_WINDOWS` | `editor,server,test,shell` | Windows `dev <name>` creates |
 | `ai_cmd` | `DEV_AI_CMD` | `claude` | AI tool for `prefix + a` (one word: a command name or path) |
 | `ai_args` | `DEV_AI_ARGS` | `--enable-auto-mode` for claude, `--mode auto` for agy, `--auto` for kimi, none otherwise | Flags for the AI tool |
-| `ai_args_claude`, `ai_args_agy`, `ai_args_kimi` | `DEV_AI_ARGS_CLAUDE`, `DEV_AI_ARGS_AGY`, `DEV_AI_ARGS_KIMI` | unset | Flags for one tool only; override `ai_args`, so a switch to another tool never inherits them |
+| `ai_args_claude`, `ai_args_agy`, `ai_args_kimi`, `ai_args_codex` | `DEV_AI_ARGS_CLAUDE`, `DEV_AI_ARGS_AGY`, `DEV_AI_ARGS_KIMI`, `DEV_AI_ARGS_CODEX` | unset | Flags for one tool only; override `ai_args`, so a switch to another tool never inherits them |
 | `ssh_key` | `DEV_SSH_KEY` | unset | Key to `ssh-add` before the AI tool starts |
 | `key_agent`, `key_agent_switch`, `key_term`, `key_git`, `key_kb`, `key_new`, `key_coordinator`, `key_overview`, `key_remove`, `key_close` | `DEV_KEY_AGENT`, `DEV_KEY_AGENT_SWITCH`, … | `a`, `A`, `j`, `g`, `k`, `N`, `S`, `O`, `X`, `W` | Popup and grid keys (after `prefix`) |
 | `agent_launch_cmd` | `DEV_AGENT_LAUNCH_CMD` | unset | Start grid agents with your own command; `{ws}`, `{path}`, `{sid}` are filled in |

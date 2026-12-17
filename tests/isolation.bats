@@ -19,7 +19,10 @@ setup() {
     [[ "$XDG_STATE_HOME" == "$BATS_TEST_TMPDIR"/* ]]
 }
 
-@test "an agent opened without a launcher runs a stub, never the real claude" {
+@test "an agent opened without a launcher runs a stub, never a real tool" {
     isolate_tmux
-    [ "$(command -v claude)" = "$BATS_TEST_TMPDIR/stub-bin/claude" ]
+    local tool
+    for tool in claude agy kimi codex; do
+        [ "$(command -v "$tool")" = "$BATS_TEST_TMPDIR/stub-bin/$tool" ]
+    done
 }

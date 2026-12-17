@@ -146,12 +146,31 @@ classify_edited() {
     [ "$output" = "0" ]
 }
 
-@test "the tool cycle is claude, agy, kimi, then claude again; an unlisted tool restarts it" {
-    run zsh -c 'source "$1" 2>/dev/null; _dev_next_ai_tool claude; _dev_next_ai_tool agy; _dev_next_ai_tool kimi; _dev_next_ai_tool codex' _ "$DEV_ZSH" </dev/null
-    [ "${lines[0]}" = "agy" ]
-    [ "${lines[1]}" = "kimi" ]
-    [ "${lines[2]}" = "claude" ]
-    [ "${lines[3]}" = "claude" ]
+@test "Codex screens distinguish the composer, a running turn and a permissions menu" {
+    classify codex-idle.txt
+    [ "$output" = "idle" ]
+    classify codex-working.txt
+    [ "$output" = "working" ]
+    classify_edited codex-working.txt 4 "  └ Connection failed: error sending request"
+    [ "$output" = "working" ]
+    classify codex-waiting.txt
+    [ "$output" = "waiting" ]
+}
+
+@test "the tool cycle includes Codex after Kimi and restarts for custom tools" {
+    run zsh -c 'source "$1" 2>/dev/null; for tool in claude agy kimi /bin/codex aider; do _dev_next_ai_tool "$tool"; done' _ "$DEV_ZSH" </dev/null
+    [ "$output" = $'agy\nkimi\ncodex\nclaude\nclaude' ]
+}
+
+@test "switching away from a working Codex agent requires confirmation" {
+    grid_with_feat
+    fake_agent_showing codex-working.txt
+    agent_cmd "$REPO" start 2 --cmd codex
+    [ "$status" -eq 0 ]
+    agent_cmd "$REPO" switch 2 claude
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"is working"*"--force"* ]]
+    [[ "$(agent_sessions)" == *-codex\|ai\|* ]]
 }
 
 # ─── dev agent start (US-24) ───
@@ -791,7 +810,7 @@ SH
     grep -qx 1 "$BATS_TEST_TMPDIR/typed"
 }
 
-# A claude, agy or kimi screen dev cannot read may be a dialog it has not
+# A claude, agy, kimi or codex screen dev cannot read may be a dialog it has not
 # seen before (a new version's permission prompt): typing there answers it.
 @test "send refuses a claude agent whose screen it cannot read, and types nothing" {
     grid_with_feat
@@ -805,11 +824,11 @@ SH
     [ ! -s "$BATS_TEST_TMPDIR/typed" ]
 }
 
-@test "send refuses an unreadable screen for agy and kimi tabs too" {
+@test "send refuses an unreadable screen for agy, kimi and codex tabs too" {
     grid_with_feat
     dialog_agent unknown-screen.txt
     local tool
-    for tool in agy kimi; do
+    for tool in agy kimi codex; do
         tmux set-option -w -t '=dev-myrepo-grid:2' @dev_ai_cmd "$tool"
         agent_cmd "$REPO" start 2
         wait_tab2_state unknown
@@ -837,7 +856,7 @@ SH
 @test "send still types into another tool's agent, whose screen is never read" {
     grid_with_feat
     dialog_agent unknown-screen.txt
-    tmux set-option -w -t '=dev-myrepo-grid:2' @dev_ai_cmd codex
+    tmux set-option -w -t '=dev-myrepo-grid:2' @dev_ai_cmd aider
     agent_cmd "$REPO" start 2
     wait_tab2_state unknown
     agent_cmd "$REPO" send 2 1 --no-confirm
@@ -955,4 +974,51 @@ press_agent_key_in_tab2() {
     local pane1; pane1="$(tmux display-message -p -t '=dev-myrepo-grid:1' '#{pane_id}')"
     run zsh -c 'source "$1" 2>/dev/null; _dev_agent_command "$2"' _ "$DEV_ZSH" "$pane1" </dev/null
     [[ "$output" == *"claude --enable-auto-mode"* ]]
+}
+
+
+@test "a different --cmd on a running agent cannot relabel it or replace its saved flags" {
+    grid_with_feat
+    agent_cmd "$REPO" start 2 --cmd claude -- --model opus
+    [ "$status" -eq 0 ]
+    agent_cmd "$REPO" start 2 --cmd codex -- --model test-model
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"dev agent switch 2 codex"* ]]
+    tab2_agent_command
+    [[ "$output" == *"claude --enable-auto-mode '--model' 'opus'"* ]]
+    agent_cmd "$REPO" switch 2 codex --force
+    [ "$status" -eq 0 ]
+    tab2_agent_command
+    [[ "$output" == *"; codex" ]]
+    agent_cmd "$REPO" switch 2 claude
+    tab2_agent_command
+    [[ "$output" == *"claude --enable-auto-mode '--model' 'opus'"* ]]
+}
+
+@test "after changing the default, a running Codex agent still gets the unreadable screen guard" {
+    grid_with_feat
+    dialog_agent unknown-screen.txt
+    export DEV_AI_CMD=codex
+    agent_cmd "$REPO" start 2
+    [ "$status" -eq 0 ]
+    export DEV_AI_CMD=aider
+    agent_cmd "$REPO" send 2 hello --no-confirm
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"cannot read"*"codex"* ]]
+    agent_cmd "$REPO" start 2 --cmd aider
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"already runs codex"* ]]
+    [ ! -s "$BATS_TEST_TMPDIR/typed" ]
+}
+
+@test "send refuses a missing agent pane even with --force" {
+    grid_with_feat
+    dialog_agent unknown-screen.txt
+    agent_cmd "$REPO" start 2
+    local session; session="$(agent_sessions | cut -d'|' -f1)"
+    tmux set-option -t "=${session}:" @dev_agent_pane '%999999'
+    agent_cmd "$REPO" send 2 hello --force --no-confirm
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"agent pane"*"gone"* ]]
+    [ ! -s "$BATS_TEST_TMPDIR/typed" ]
 }

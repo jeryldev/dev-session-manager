@@ -31,6 +31,7 @@ typeset -gA _DEV_CFG_ENV=(
     ai_args_claude DEV_AI_ARGS_CLAUDE
     ai_args_agy DEV_AI_ARGS_AGY
     ai_args_kimi DEV_AI_ARGS_KIMI
+    ai_args_codex DEV_AI_ARGS_CODEX
     ssh_key DEV_SSH_KEY
     home_dir DEV_HOME_DIR
     windows DEV_WINDOWS
@@ -267,6 +268,7 @@ _dev_show_prerequisites() {
     _dev_check_optional claude  "AI popup: Prefix a"    "brew install claude-code"
     _dev_check_optional agy     "AI popup: Prefix A"    "Antigravity CLI"
     _dev_check_optional kimi    "AI popup: Prefix A"    "https://www.kimi.com/code"
+    _dev_check_optional codex   "AI popup: Prefix A"    "OpenAI Codex CLI"
     _dev_check_optional kb      "Kanban popup: Prefix k" "brew install jeryldev/tap/kb"
     _dev_check_optional lazygit "Git popup: Prefix g"   "brew install lazygit"
 
@@ -1477,8 +1479,7 @@ _dev_agent_doing() {
     case "$1" in
         working) print -r -- "is working" ;;
         waiting) print -r -- "is waiting for an answer" ;;
-        # claude, agy and kimi screens are read; for any other tool a running
-        # agent may be mid-turn.
+        # An unrecognised screen may be mid-turn.
         unknown) print -r -- "is running, and dev cannot tell whether it is busy" ;;
     esac
 }
@@ -1718,7 +1719,7 @@ dev() {
             echo -e "  ${BLUE}dev agent reset coordinator${NC} The coordinator's next start is a new conversation (--force)"
             echo -e "  ${BLUE}dev agent history <t>${NC} Tab t's conversations, newest first, each with its claude --resume"
             echo -e "  ${BLUE}dev agent resume <t>${NC} Tab t goes back to an earlier conversation and keeps it ([id] --force)"
-            echo -e "  ${BLUE}dev agent switch <t>${NC} Switch tab t's AI tool (claude / agy / kimi)"
+            echo -e "  ${BLUE}dev agent switch <t>${NC} Switch tab t's AI tool (${(j: / :)_DEV_AI_TOOLS})"
             echo -e "  ${BLUE}dev agent dashboard${NC} The prefix O dashboard, in this terminal"
             echo -e "  ${BLUE}dev grid${NC}           One tab per git worktree of this repo"
             echo -e "                     (--filter <text>  --limit <1-9>  --session <name>)"
@@ -1754,7 +1755,7 @@ dev() {
             echo -e "${YELLOW}Popup keybindings (inside tmux):${NC}"
             local conflicts="$(_dev_text_get -g @dev_key_conflicts)" setting k label held
             for setting label in key_agent "AI assistant ($(_dev_cfg ai_cmd))" \
-                    key_agent_switch "Switch this tab's AI tool (claude / agy / kimi)" key_kb "Kanban board (kb)" \
+                    key_agent_switch "Switch this tab's AI tool (${(j: / :)_DEV_AI_TOOLS})" key_kb "Kanban board (kb)" \
                     key_git "Git UI (lazygit)" key_term "Terminal (shell)" key_new "New branch as a grid tab" \
                     key_coordinator "Grid coordinator agent" key_overview "Dashboard: every tab, its agent's state" \
                     key_remove "Remove this tab's worktree (asks first)" \
@@ -2072,8 +2073,8 @@ dev() {
             echo -e "  ${BLUE}Prefix )${NC}          Switch to next session"
             echo ""
             echo -e "${YELLOW}Dev popups and grid keys (default keys; dev help shows yours):${NC}"
-            echo -e "  ${BLUE}Prefix a${NC}          AI assistant popup (/exit stops it; prefix a resumes it)"
-            echo -e "  ${BLUE}Prefix A${NC}          Switch this tab's AI tool (claude / agy / kimi)"
+            echo -e "  ${BLUE}Prefix a${NC}          AI assistant popup (prefix d hides it; /exit stops it)"
+            echo -e "  ${BLUE}Prefix A${NC}          Switch this tab's AI tool (${(j: / :)_DEV_AI_TOOLS})"
             echo -e "  ${BLUE}Prefix k${NC}          Kanban board popup"
             echo -e "  ${BLUE}Prefix g${NC}          Git UI popup"
             echo -e "  ${BLUE}Prefix j${NC}          Terminal popup"
@@ -2311,9 +2312,13 @@ _dev_agent_cfg() {
     [[ -n "$value" ]] && print -r -- "$value" || _dev_cfg "$1"
 }
 
+# Publish and invalidate the same settings when a tool or its flags change.
+typeset -ga _DEV_AI_TOOLS=(claude agy kimi codex)
+typeset -ga _DEV_AGENT_SETTINGS=(ai_cmd ai_args ai_args_${^_DEV_AI_TOOLS} ssh_key agent_launch_cmd)
+
 _dev_publish_config() {
     local key value
-    for key in ai_cmd ai_args ai_args_claude ai_args_agy ai_args_kimi ssh_key agent_launch_cmd; do
+    for key in "${_DEV_AGENT_SETTINGS[@]}"; do
         value="$(_dev_cfg "$key")"
         if [[ -n "$value" ]]; then
             _dev_text_set -g "@dev_cfg_${key}" "$value"
@@ -2323,12 +2328,7 @@ _dev_publish_config() {
     done
 }
 
-# The AI tools prefix A and the dashboard's t cycle a tab through, in order.
-# Any other tool (codex, aider, ...) still works as ai_cmd; the cycle from an
-# unlisted tool starts again at the default.
-typeset -ga _DEV_AI_TOOLS=(claude agy kimi)
-
-# How soon an agy or kimi --continue must fail to count as failing at
+# How soon a resume must fail to count as failing at
 # startup, with nothing to continue, rather than as a session that ran.
 typeset -g _DEV_STARTUP_SECS=5
 
@@ -2340,12 +2340,21 @@ _dev_next_ai_tool() {
     print -r -- "${_DEV_AI_TOOLS[1]}"
 }
 
+# A change to the default doesn't change an already running agent. Prefer
+# its launch stamp when deciding whether to switch or where to send a brief.
+_dev_agent_tool() {
+    local tool=""
+    [[ -n "$2" ]] && tool="$(tmux show-options -t "=$2:" -qv @dev_agent_tool 2>/dev/null)"
+    [[ -n "$tool" ]] || tool="$(tmux display-message -p -t "$1" '#{@dev_ai_cmd}')"
+    print -r -- "${tool:-$(_dev_agent_cfg ai_cmd)}"
+}
+
 # The shell command that starts a pane's agent, built here in zsh so every
 # value is quoted once, properly. A popup's pane leads back to the pane its
 # workspace started from.
 _dev_agent_command() {
     local pane="$1" origin from_popup=0
-    origin="$(_dev_agent_origin "$pane")"
+    origin="${2:-$(_dev_agent_origin "$pane")}"
     [[ "$origin" != "$pane" ]] && from_popup=1
     pane="$origin"
 
@@ -2358,8 +2367,7 @@ _dev_agent_command() {
     if (( from_popup )) && [[ "$(tmux display-message -p -t "$pane" '#{@dev_popup_kind}')" == coordinator ]]; then
         sid=""
     fi
-    ai_cmd="$(tmux display-message -p -t "$pane" '#{@dev_ai_cmd}')"
-    [[ -n "$ai_cmd" ]] || ai_cmd="$(_dev_agent_cfg ai_cmd)"
+    ai_cmd="${3:-$(_dev_agent_tool "$pane")}"
     # Flags for this one tool (ai_args_kimi, ...) beat the global ai_args, which
     # beat the built-in default: flags set for one tool no longer have to leak
     # into every other tool a tab switches to.
@@ -2368,8 +2376,12 @@ _dev_agent_command() {
     [[ -z "$ai_args" && "${ai_cmd:t}" == claude ]] && ai_args="--enable-auto-mode"
     [[ -z "$ai_args" && "${ai_cmd:t}" == agy ]] && ai_args="--mode auto"
     [[ -z "$ai_args" && "${ai_cmd:t}" == kimi ]] && ai_args="--auto"
-    # Flags given to `dev agent start <ws> -- ...` for this workspace.
-    local extra="$(_dev_text_get -w -t "$pane" @dev_agent_args)"
+    # Flags given to `dev agent start <ws> -- ...` for this tool and workspace.
+    # Older untagged flags cannot safely be attributed after a switch.
+    local extra="" args_tool="$(tmux show-options -w -t "$pane" -qv @dev_agent_args_tool)"
+    if [[ "$args_tool" == "$ai_cmd" ]]; then
+        extra="$(_dev_text_get -w -t "$pane" @dev_agent_args)"
+    fi
     ai_args="${ai_args}${extra:+ $extra}"
     ai_args="${ai_args# }"
     local launch="$(_dev_agent_cfg agent_launch_cmd)" ssh_key="$(_dev_agent_cfg ssh_key)"
@@ -2396,24 +2408,23 @@ _dev_agent_command() {
         out+="echo ${(qq)refused} >&2; exit 1"
     else
         local base="${ai_cmd}${ai_args:+ $ai_args}"
-        local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"
-        # The kept-aside stderr goes when the session does, however it ends:
-        # a HUP from a killed popup runs the EXIT trap once the agent is gone.
-        local cleanup="trap 'rm -f ${(qq)err}' EXIT; trap 'exit 129' HUP; trap 'exit 143' TERM; "
+        local resume="" fresh="$base"
         if [[ "${ai_cmd:t}" == claude && -n "$sid" ]]; then
-            # --resume first: --session-id refuses an id that already exists.
-            # The first time there is nothing to resume, and claude says so in
-            # red above the new conversation; that is kept aside and shown only
-            # if starting the conversation fails too.
-            out+="${cleanup}$base --resume ${(qq)sid} 2>${(qq)err} || $base --session-id ${(qq)sid} || cat ${(qq)err} >&2"
+            # --session-id refuses an id that already exists.
+            resume="$base --resume ${(qq)sid}"
+            fresh+=" --session-id ${(qq)sid}"
         elif [[ "${ai_cmd:t}" == (agy|kimi) && -n "$sid" && -z "$(tmux display-message -p -t "$pane" '#{@dev_agent_fresh}')" ]]; then
-            # A fresh conversation only when --continue failed at startup
-            # (nothing to continue here yet): a session that ran and then
-            # exited non-zero must not be followed by a new one, which the
-            # next --continue would resume instead of the work.
-            out+="${cleanup}started=\$(date +%s); $base --continue 2>${(qq)err}; rc=\$?; "
-            out+="if [ \$rc -ne 0 ] && [ \$(( \$(date +%s) - started )) -lt ${_DEV_STARTUP_SECS} ]; then $base; rc=\$?; fi; "
-            out+="[ \$rc -eq 0 ] || cat ${(qq)err} >&2; exit \$rc"
+            resume="$base --continue"
+        fi
+        if [[ -n "$resume" ]]; then
+            # A session that ran and then failed must not be followed by a new
+            # conversation. Keep the startup diagnostic only if launch fails,
+            # and return the tool's status even when printing that diagnostic.
+            out+='err=$(mktemp "${TMPDIR:-/tmp}/dev-resume.XXXXXXXX") || exit 1; '
+            out+="trap 'rm -f \"\$err\"' EXIT; trap 'exit 129' HUP; trap 'exit 143' TERM; "
+            out+="started=\$(date +%s); $resume 2>\"\$err\"; rc=\$?; "
+            out+="if [ \$rc -ne 0 ] && [ \$(( \$(date +%s) - started )) -lt ${_DEV_STARTUP_SECS} ]; then $fresh; rc=\$?; fi; "
+            out+="[ \$rc -eq 0 ] || cat \"\$err\" >&2; exit \$rc"
         else
             out+="$base"
         fi
@@ -2463,15 +2474,19 @@ _dev_popup_in() {
 }
 
 _dev_agent_exec() {
-    local cmd origin rc
-    cmd="$(_dev_agent_command "$1")" || return 1
+    local cmd origin tool rc
+    origin="$(_dev_agent_origin "$1")"
+    tool="$(_dev_agent_tool "$origin")"
+    cmd="$(_dev_agent_command "$1" "$origin" "$tool")" || return 1
     # Marks the workspace as having had an agent, so status can tell a dead
     # one from one never started; and records which pane is the agent's, so a
     # brief never lands in a shell split beside it.
-    origin="$(_dev_agent_origin "$1")"
     tmux set-option -w -t "$origin" @dev_agent_started 1 2>/dev/null
     tmux set-option -w -t "$origin" -u @dev_agent_fresh 2>/dev/null
-    [[ -n "$TMUX_PANE" ]] && tmux set-option -t "$TMUX_PANE" @dev_agent_pane "$TMUX_PANE" 2>/dev/null
+    if [[ -n "$TMUX_PANE" ]]; then
+        tmux set-option -t "$TMUX_PANE" @dev_agent_pane "$TMUX_PANE" \; \
+            set-option -t "$TMUX_PANE" @dev_agent_tool "$tool" 2>/dev/null
+    fi
     sh -c "$cmd"
     rc=$?
     # A popup closes the moment its command ends; a failed launch would flash
@@ -2549,13 +2564,13 @@ _dev_bind_popup() {
 # installed lazygit or a changed setting changes it and rebinds.
 # Bump when what a key runs or how it looks changes, so a running tmux server
 # picks the change up on the next shell, not only after `dev reload`.
-_DEV_BINDINGS_REV=10
+_DEV_BINDINGS_REV=11
 
 _dev_binding_signature() {
     local key parts="${DEV_VERSION}|${_DEV_BINDINGS_REV}|${DEV_SCRIPT}|${SHELL}"
     _dev_has_command kb && parts+="|kb"
     _dev_has_command lazygit && parts+="|lazygit"
-    for key in ai_cmd ai_args ai_args_claude ai_args_agy ai_args_kimi ssh_key agent_launch_cmd key_agent key_agent_switch key_term key_kb key_git key_new key_coordinator key_overview key_remove key_close; do
+    for key in "${_DEV_AGENT_SETTINGS[@]}" key_agent key_agent_switch key_term key_kb key_git key_new key_coordinator key_overview key_remove key_close; do
         parts+="|$(_dev_cfg "$key")"
     done
     print -r -- "$parts"
@@ -2663,7 +2678,7 @@ _dev_setup_popup_keybindings() {
 # ─── Workspace agents: dev agent start / send / status ───
 
 # What an agent's screen says it is doing: working, idle, waiting or unknown.
-# Read from claude 2.1.286's and kimi 2.9.1's own screens
+# Read from Claude, agy, Kimi and Codex screens
 # (tests/fixtures/agent-screens); a screen that matches none is unknown, never
 # a guessed idle. Byte patterns, so the multibyte spinner glyphs match in any
 # locale.
@@ -2683,7 +2698,8 @@ _dev_agent_screen_state() {
     for (( i = ${#lines}; i >= 1; i-- )); do
         [[ -n "${lines[i]//[[:space:]]/}" ]] && { last="${(L)lines[i]}"; break; }
     done
-    if [[ "$last" == *"enter to confirm"* || "$last" == *"esc to cancel"* ]]; then
+    if [[ "$last" == *"enter to confirm"* || "$last" == *"esc to cancel"* ||
+          "$last" == *"enter select · esc back"* || "$last" == *"enter to submit"* ]]; then
         print -r -- waiting
         return
     fi
@@ -2692,6 +2708,14 @@ _dev_agent_screen_state() {
         print -r -- unknown
         return
     fi
+    # Codex puts its interrupt hint above the composer, sometimes followed
+    # by details (for instance when reconnecting). Ignore prior turns.
+    for (( i = box - 1; i >= 1 && i >= box - 4; i-- )); do
+        if [[ "${lines[i]}" == (•|◦)*"esc to interrupt)"* ]]; then
+            print -r -- working
+            return
+        fi
+    done
     # The spinner is the last line above the input box: for claude a glyph,
     # then a capitalised word and an ellipsis ("✶ Julienning…", the finished
     # "✻ Cooked for 2s" has none); for kimi a moon-phase glyph and a tip
@@ -2716,7 +2740,7 @@ _dev_agent_screen_state() {
 }
 
 # The line number where the input box's top starts, the last box on screen;
-# 0 when there is none. Claude's and agy's box top is a rule (a run of ─, which
+# 0 when there is none. Claude, agy and Codex's box top is a rule (a run of ─, which
 # wraps onto several lines when wider than the pane) then the ❯ or › prompt;
 # kimi's is a rounded corner ╭ then the "│ >" prompt row.
 _dev_agent_screen_box() {
@@ -2855,14 +2879,20 @@ _dev_agent_start() {
     index="$(_dev_agent_resolve "$ws")" || return 1
     local target="=${grid_session}:${index}"
     local ws_id="$(tmux show-options -w -t "$target" -qv @dev_ws_id)"
+    local running="$(_dev_agent_session_of "$ws_id")"
+    local current="$(_dev_agent_tool "$target" "$running")"
+    # Never change the label or send a brief to a different running tool.
+    if [[ -n "$running" && -n "$cmd" && "$cmd" != "$current" ]]; then
+        echo -e "${RED}Error: tab ${index} already runs ${current}. Use 'dev agent switch ${index} ${cmd}' first${NC}"
+        return 1
+    fi
     [[ -n "$cmd" ]] && tmux set-option -w -t "$target" @dev_ai_cmd "$cmd"
-    # The tab's agent flags are kept for each later start (a workspace whose
-    # agent runs at a higher effort, say) until `dev agent reset` clears them.
+    # Remember which tool owns these flags, even if the global default changes.
     if (( ${#extra} )); then
+        tmux set-option -w -t "$target" @dev_agent_args_tool "${cmd:-$current}"
         _dev_text_set -w -t "$target" @dev_agent_args "${(j: :)${(qq)extra[@]}}"
     fi
-    local running
-    if running="$(_dev_agent_session_of "$ws_id")"; then
+    if [[ -n "$running" ]]; then
         echo -e "${BLUE}Agent for tab ${index} already running (${running})${NC}"
         (( ${#extra} )) && echo -e "${YELLOW}Its flags (${extra[*]}) apply from its next start: /exit it, then start it again${NC}"
         [[ -z "$brief" ]] || _dev_agent_send "$index" --file "$brief"
@@ -2953,6 +2983,7 @@ _dev_agent_reset() {
     fi
     # A fresh start: flags given to an earlier `dev agent start -- ...` go too.
     tmux set-option -w -t "$target" -u @dev_agent_args 2>/dev/null
+    tmux set-option -w -t "$target" -u @dev_agent_args_tool 2>/dev/null
     local effective_cmd="${cmd:-$(_dev_agent_cfg ai_cmd)}"
     echo -e "${GREEN}✓ Tab ${index}'s next agent (${effective_cmd}) starts a new conversation, with no saved flags${NC}"
     if [[ "${effective_cmd:t}" == claude && -n "$old" ]]; then
@@ -3149,11 +3180,13 @@ _dev_agent_switch() {
         origin="$(tmux display-message -p -t "=${grid_session}:${index}" '#{pane_id}')"
     fi
     window_id="$(tmux display-message -p -t "$origin" '#{window_id}')"
-    ws_id="$(tmux show-options -w -t "$window_id" -qv @dev_ws_id)"
+    # Plain windows have no workspace stamp. Use the same fallback key as
+    # prefix a, or it would find and reattach the previous tool after a switch.
+    ws_id="$(tmux display-message -p -t "$origin" "$(_dev_popup_key_format)")"
     index="$(tmux display-message -p -t "$window_id" '#{window_index}')"
     label="$(_dev_window_label "$window_id" "$(tmux display-message -p -t "$window_id" '#{window_name}')")"
-    cur="$(tmux display-message -p -t "$origin" '#{@dev_ai_cmd}')"
-    [[ -n "$cur" ]] || cur="$(_dev_agent_cfg ai_cmd)"
+    local running="$(_dev_agent_session_of "$ws_id")"
+    cur="$(_dev_agent_tool "$origin" "$running")"
     alt="$(_dev_next_ai_tool "$cur")"
 
     if [[ -z "$choice" ]]; then
@@ -3163,6 +3196,9 @@ _dev_agent_switch() {
             read -r choice || return 0
             [[ "$choice" == (q|Q) ]] && return 0
             [[ -n "$choice" ]] || choice="$alt"
+            # The prompt can stay open while the agent exits or is replaced.
+            running="$(_dev_agent_session_of "$ws_id")"
+            cur="$(_dev_agent_tool "$origin" "$running")"
         else
             choice="$alt"
         fi
@@ -3176,8 +3212,6 @@ _dev_agent_switch() {
         return 1
     fi
 
-    local running=""
-    [[ -n "$ws_id" ]] && running="$(_dev_agent_session_of "$ws_id" 2>/dev/null)"
     if [[ -n "$running" && "$choice" != "$cur" ]]; then
         local doing="$(_dev_agent_doing "$(tmux capture-pane -p -t "=${running}:" 2>/dev/null | _dev_agent_screen_state)")"
         if [[ -n "$doing" && ! $force -eq 1 ]]; then
@@ -3197,11 +3231,9 @@ _dev_agent_switch() {
         tmux kill-session -t "=${running}" 2>/dev/null
     fi
 
-    tmux set-option -w -t "$window_id" @dev_ai_cmd "$choice"
+    tmux set-option -w -t "$window_id" @dev_ai_cmd "$choice" || return 1
     echo -e "${GREEN}✓ Tab ${index} (${label}) AI tool set to ${choice}${NC}"
     if [[ -n "$client" ]]; then
-        local -a spec=("${(@f)$(_dev_popup_spec ai)}")
-        tmux run-shell -t "$origin" "$(_dev_popup_script ai "${spec[1]}" "${spec[2]}" nodisplay)"
         tmux run-shell -b "sleep 0.3; zsh ${(qq)DEV_SCRIPT} __popup ai ${(qq)client} ${(qq)origin}"
     fi
     return 0
@@ -3291,9 +3323,17 @@ _dev_agent_send() {
         echo -e "${RED}Error: no agent running for tab ${index}; start one with 'dev agent start ${index}'${NC}"
         return 1
     fi
+    # Inspect the same pane that will receive the keys, even if a different
+    # pane is active. Never fall back to a shell if the recorded pane died.
+    local pane="$(tmux show-options -t "=${session}:" -qv @dev_agent_pane)"
+    [[ -n "$pane" ]] || pane="$(tmux display-message -p -t "=${session}:" '#{pane_id}')"
+    if [[ -z "$pane" || "$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null)" != "$session" ]]; then
+        echo -e "${RED}Error: the agent pane for tab ${index} is gone${NC}"
+        return 1
+    fi
     # Keys typed while the agent shows a question answer it: "2 tests fail"
     # would pick option 2, and Enter on a trust dialog can pick "No, exit".
-    local screen="$(tmux capture-pane -p -t "=${session}:" 2>/dev/null)"
+    local screen="$(tmux capture-pane -p -t "$pane" 2>/dev/null)"
     local state="$(print -r -- "$screen" | _dev_agent_screen_state)"
     if (( ! force )) && [[ "$state" == waiting ]]; then
         local question="$(print -r -- "$screen" | _dev_agent_screen_question)"
@@ -3304,8 +3344,7 @@ _dev_agent_send() {
     # A tool whose screens dev knows reads unknown when it shows one dev has
     # not seen, such as a new version's permission prompt, and keys typed
     # there answer it. Another tool's screen is never read, so it is sent.
-    local tool="$(tmux show-options -w -t "=${grid_session}:${index}" -qv @dev_ai_cmd)"
-    tool="${${tool:-$(_dev_agent_cfg ai_cmd)}:t}"
+    local tool="${$(_dev_agent_tool "=${grid_session}:${index}" "$session"):t}"
     if (( ! force )) && [[ "$state" == unknown ]] && (( ${_DEV_AI_TOOLS[(Ie)$tool]} )); then
         echo -e "${RED}Not sent: dev cannot read tab ${index}'s ${tool} screen, which may be asking something${NC}"
         echo -e "${YELLOW}Look in its popup (prefix a), or pass --force to type into it anyway${NC}"
@@ -3324,17 +3363,13 @@ _dev_agent_send() {
     elif (( ${#text} > 500 )) || [[ "$text" == *$'\n'* ]]; then
         local dir="${XDG_STATE_HOME:-$HOME/.local/state}/dev-session-manager/briefs"
         mkdir -p "$dir" || return 1
-        file="${dir}/${ws_id}-$(date +%Y%m%d-%H%M%S)-$$.md"
+        file="$(mktemp "${dir}/${ws_id}-XXXXXXXX")" || return 1
         print -r -- "$text" > "$file" || return 1
         line="Read and follow the instructions in ${file}"
     else
         line="$text"
     fi
 
-    # The agent's own pane, recorded when it started: the active pane may be
-    # a shell split beside it, where a brief would run as a command.
-    local pane="$(tmux show-options -t "=${session}:" -qv @dev_agent_pane)"
-    _dev_pane_exists "$pane" || pane="$(tmux display-message -p -t "=${session}:" '#{pane_id}')"
     # The end of the line is what is unique to it — every pointer starts
     # "Read and follow the instructions in" — and only a new occurrence counts:
     # an earlier brief still on screen must not confirm this one.
@@ -3425,10 +3460,14 @@ _dev_agent_status() {
     done
     (( json )) || printf "  %-3s %-${width}s  %-${bwidth}s  %-10s %-8s %-12s %-40s %s\n" "#" "workspace" "branch" "state" "agent" "updated" "conversation" "detail"
     local updated title last first conversation j_updated j_title j_last j_first
+    local tab_cmd sid default_cmd="$(_dev_agent_cfg ai_cmd)"
     for row in "${rows[@]}"; do
         IFS="$us" read -r index name workspace branch changes agent ctx detail <<< "$row"
         updated="" title="" last="" first=""
-        IFS="$us" read -r updated title last first <<< "$(_dev_conversation_summary "$(tmux show-options -w -t "=${grid_session}:${index}" -qv @dev_agent_sid)")"
+        IFS='|' read -r tab_cmd sid <<< "$(tmux display-message -p -t "=${grid_session}:${index}" '#{@dev_ai_cmd}|#{@dev_agent_sid}')"
+        if [[ "${${tab_cmd:-$default_cmd}:t}" == claude && -n "$sid" ]]; then
+            IFS="$us" read -r updated title last first <<< "$(_dev_conversation_summary "$sid")"
+        fi
         if (( json )); then
             # dirty is a count, or null when git could not say.
             [[ "$changes" == <-> ]] && state="$changes" || state=null
@@ -3734,6 +3773,7 @@ _dev_dashboard_frame() {
         esac
         print -r -- "${stem}${colour[$agent]:-}$(_dev_fit "$state_plain" $(( width - 6 )))${reset}"
         [[ -n "$detail" ]] && print -r -- "${stem}$(_dev_fit "\"${detail}\"" $(( width - 6 )))"
+        [[ "${${tab_cmd:-$default_cmd}:t}" == claude ]] || continue
         conversation="$(_dev_conversation_line "$(_dev_conversation_summary "$(tmux show-options -w -t "=${grid_session}:${index}" -qv @dev_agent_sid 2>/dev/null)")")"
         [[ -n "$conversation" ]] && print -r -- "${stem}${colour[none]}$(_dev_fit "$conversation" $(( width - 6 )))${reset}"
     done
@@ -3804,13 +3844,14 @@ _dev_dashboard() {
                     _dev_open_tab_agent "$grid_session" "$n" "$client" && return 0
                     ;;
                 start\ *)
-                    (cd "$repo" && DEV_GRID="$repo" _dev_agent_start "$n") &>/dev/null
+                    local result
+                    if ! result="$(cd "$repo" && DEV_GRID="$repo" _dev_agent_start "$n" 2>&1)"; then
+                        notice="$(_dev_fit "${result%%$'\n'*}" $(( width - 2 )))"
+                    fi
                     fetched=-1
                     ;;
                 tool\ *)
                     if _dev_tab_exists "$grid_session" "$n"; then
-                        local cur_cmd="$(tmux show-options -w -t "=${grid_session}:${n}" -qv @dev_ai_cmd 2>/dev/null)"
-                        [[ -n "$cur_cmd" ]] || cur_cmd="$(_dev_agent_cfg ai_cmd)"
                         # As prefix A: a busy agent is never stopped from one
                         # key; an idle one is stopped, so the tab's next start
                         # runs the new tool.
@@ -3820,6 +3861,7 @@ _dev_dashboard() {
                         if [[ -n "$doing" ]]; then
                             notice="tab ${n}'s agent ${doing} — switch it from its popup (prefix $(_dev_cfg key_agent_switch))"
                         else
+                            local cur_cmd="$(_dev_agent_tool "=${grid_session}:${n}" "$tool_session")"
                             [[ -n "$tool_session" ]] && tmux kill-session -t "=${tool_session}" 2>/dev/null
                             tmux set-option -w -t "=${grid_session}:${n}" @dev_ai_cmd "$(_dev_next_ai_tool "$cur_cmd")"
                         fi

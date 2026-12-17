@@ -1,0 +1,8 @@
+  Update Model Permissions
+
+› 1. Ask for approval  Read and edit workspace files and run commands
+  2. Approve for me    Only ask for actions detected as potentially unsafe
+  3. Full Access       Use with caution
+  4. Read Only         Read workspace files
+
+  enter select · esc back

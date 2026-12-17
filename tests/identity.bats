@@ -149,7 +149,7 @@ agent_command() {
     local sid; sid="$(tab_option 2 @dev_agent_sid)"
     agent_command "$(pane_of '=dev-myrepo-grid:2')"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"claude --enable-auto-mode --resume '$sid' 2>"*"|| claude --enable-auto-mode --session-id '$sid' || cat "* ]]
+    [[ "$output" == *"claude --enable-auto-mode --resume '$sid' 2>"*"then claude --enable-auto-mode --session-id '$sid'; "* ]]
 }
 
 @test "the agent starts in its workspace, wherever the pane has wandered" {
@@ -167,14 +167,12 @@ agent_command() {
     [[ "$output" != *"--resume"* ]]
 }
 
-@test "another agent is not handed claude's flags" {
+@test "Codex starts with its own defaults in a grid" {
     # US-12.1 (B3)
     grid_with_feat
     export DEV_AI_CMD=codex
     agent_command "$(pane_of '=dev-myrepo-grid:2')"
-    [[ "$output" == *"codex"* ]]
-    [[ "$output" != *"--enable-auto-mode"* ]]
-    [[ "$output" != *"--resume"* ]]
+    [ "$output" = "cd '$CODE/myrepo-feat' || exit 1; codex" ]
 }
 
 @test "a grid tab's agy resumes with --continue, or starts fresh with --mode auto" {
@@ -245,6 +243,24 @@ run_launch() {
     [ "$status" -eq 3 ]
     [ "$(wc -l < "$CALLS" | tr -d ' ')" -eq 1 ]
     [[ "$output" == *crashed* ]]
+}
+
+@test "a failed Claude resume and fresh launch report both errors and the launch status" {
+    grid_with_feat
+    run_launch claude 'case "$*" in *--resume*) echo unavailable >&2; exit 1 ;; esac; echo failed >&2; exit 7'
+    [ "$status" -eq 7 ]
+    [[ "$output" == *failed*unavailable* ]]
+    [ "$(wc -l < "$CALLS" | tr -d ' ')" -eq 2 ]
+}
+
+@test "Codex flags override global flags and refresh on a running server" {
+    start_isolated_server dev-plain
+    export DEV_AI_CMD=codex DEV_AI_ARGS="--global" DEV_AI_ARGS_CODEX="--model test-model"
+    agent_command "$(pane_of '=dev-plain:')"
+    [ "$output" = "codex --model test-model" ]
+    export DEV_AI_ARGS_CODEX="--profile work"
+    agent_command "$(pane_of '=dev-plain:')"
+    [ "$output" = "codex --profile work" ]
 }
 
 @test "the launcher leaves no .err file behind when the session ends" {

@@ -57,10 +57,11 @@ if command -v brew &>/dev/null; then
     fi
   fi
 
-  # Antigravity CLI (AI popup / switcher)
-  if command -v agy &>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} agy (AI popup: Prefix A)"
-  fi
+  for tool in agy kimi codex; do
+    if command -v "$tool" &>/dev/null; then
+      echo -e "  ${GREEN}✓${NC} $tool (AI popup: Prefix A)"
+    fi
+  done
 
   # kb (Kanban popup)
   if command -v kb &>/dev/null; then

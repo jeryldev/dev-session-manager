@@ -477,3 +477,57 @@ popup_clients() { tmux list-clients -F '#{session_name}' | grep -cv '^dev-myrepo
     press q
     until_true '! pgrep -f "__dashboard" >/dev/null'
 }
+
+@test "Ctrl-P A selects Codex for one tab and Ctrl-P a reattaches the same agent" {
+    tmux set-option -g prefix C-p
+    local prefix=$'\x10' ws session pane
+    unset DEV_AGENT_LAUNCH_CMD
+    tmux set-environment -gu DEV_AGENT_LAUNCH_CMD
+    DEV_AI_ARGS_CODEX="--model test-model" zsh "$DEV_ZSH" reload
+    press "$prefix" 2
+    until_true '[ "$(tmux display-message -p -t "=dev-myrepo-grid:" "#{window_index}")" = 2 ]'
+    ws="$(tmux show-options -w -t '=dev-myrepo-grid:2' -v @dev_ws_id)"
+    session="ai-${ws}-codex"
+    press "$prefix" A
+    until_true 'grep -aq "kimi / codex" "$SCREEN"'
+    press codex $'\r'
+    until_true '[ "$(attached "$session")" = 1 ]'
+    until_true 'tmux capture-pane -p -t "=${session}:" | grep -q "^stub codex --model test-model$"'
+    pane="$(tmux display-message -p -t "=${session}:" '#{pane_id}')"
+    [ "$(tmux display-message -p -t "$pane" '#{pane_current_path}')" = "$CODE/myrepo-feat" ]
+    [ -z "$(tmux show-options -w -t '=dev-myrepo-grid:1' -qv @dev_ai_cmd)" ]
+    press "$prefix" d
+    until_true '[ "$(attached "$session")" = 0 ]'
+    press "$prefix" a
+    until_true '[ "$(attached "$session")" = 1 ]'
+    [ "$(tmux display-message -p -t "=${session}:" '#{pane_id}')" = "$pane" ]
+}
+
+@test "prefix A inside a plain window's busy popup asks before replacing the running agent" {
+    tmux new-window -t '=dev-myrepo-grid:3' -n scratch
+    local key=dev-myrepo-grid-3-scratch
+    press "$PREFIX" a
+    until_true '[ "$(attached "ai-$key-claude")" = 1 ]'
+    press "$PREFIX" A
+    until_true 'grep -aq "AI tool for" "$SCREEN"'
+    press codex $'\r'
+    until_true 'grep -aq "Type y to stop" "$SCREEN"'
+    tmux has-session -t "=ai-$key-claude"
+    press y $'\r'
+    until_true '[ "$(attached "ai-$key-codex")" = 1 ]'
+    ! tmux has-session -t "=ai-$key-claude"
+}
+
+@test "the dashboard cycles from Kimi to Codex and shows a failed start" {
+    DEV_AGENT_LAUNCH_CMD="exit 7" zsh "$DEV_ZSH" reload
+    tmux set-option -w -t '=dev-myrepo-grid:2' @dev_ai_cmd kimi
+    press "$PREFIX" O
+    until_true 'grep -aq "q close" "$SCREEN"'
+    press 2
+    until_true 'grep -aq "▶2 myrepo-feat" "$SCREEN"'
+    press t
+    until_true 'grep -aq "no agent · codex" "$SCREEN"'
+    press s
+    until_true 'grep -aq "exited as soon as it started (status 7)" "$SCREEN"'
+    press q
+}

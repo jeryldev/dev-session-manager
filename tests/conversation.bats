@@ -163,6 +163,18 @@ assert rows[1]["last_prompt"] == "add a test for C:\\tmp then push", rows[1]
 assert rows[1]["first_prompt"] == "first", rows[1]'
 }
 
+@test "switching to Codex hides the previous Claude conversation in status and the dashboard" {
+    saved "$(sid 2)" titled.jsonl
+    agent_cmd switch 2 codex
+    [ "$status" -eq 0 ]
+    agent_cmd status --json
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"login"* ]]
+    run zsh -c 'cd "$1" && source "$2" 2>/dev/null; _dev_dashboard_frame dev-myrepo-grid 120 0' _ "$REPO" "$DEV_ZSH" </dev/null
+    [[ "$output" == *"no agent · codex"* ]]
+    [[ "$output" != *"login"* ]]
+}
+
 # ─── the dashboard ───
 
 @test "the dashboard shows a tab's conversation under its agent" {

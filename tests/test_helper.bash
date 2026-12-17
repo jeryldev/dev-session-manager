@@ -38,13 +38,13 @@ isolate_tmux() {
     local var
     for var in $(compgen -e | grep '^DEV_'); do unset "$var"; done
 
-    # A test that opens an agent without a launcher must never start the real
-    # claude or agy: it would sign in, spend, and read the developer's projects.
+    # Never run a real agent, even when a test uses the default launcher.
     mkdir -p "$BATS_TEST_TMPDIR/stub-bin"
-    printf '#!/bin/sh\necho "stub claude $*"\nexec sleep 600\n' > "$BATS_TEST_TMPDIR/stub-bin/claude"
-    printf '#!/bin/sh\necho "stub agy $*"\nexec sleep 600\n' > "$BATS_TEST_TMPDIR/stub-bin/agy"
-    printf '#!/bin/sh\necho "stub kimi $*"\nexec sleep 600\n' > "$BATS_TEST_TMPDIR/stub-bin/kimi"
-    chmod +x "$BATS_TEST_TMPDIR/stub-bin/claude" "$BATS_TEST_TMPDIR/stub-bin/agy" "$BATS_TEST_TMPDIR/stub-bin/kimi"
+    local tool
+    for tool in claude agy kimi codex; do
+        printf '#!/bin/sh\necho "stub %s $*"\nexec sleep 600\n' "$tool" > "$BATS_TEST_TMPDIR/stub-bin/$tool"
+        chmod +x "$BATS_TEST_TMPDIR/stub-bin/$tool"
+    done
     case ":$PATH:" in *":$BATS_TEST_TMPDIR/stub-bin:"*) ;; *) export PATH="$BATS_TEST_TMPDIR/stub-bin:$PATH" ;; esac
 
     command -v tmux &>/dev/null || return 0

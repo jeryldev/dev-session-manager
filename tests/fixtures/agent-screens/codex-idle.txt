@@ -1,0 +1,8 @@
+  >_ OpenAI Codex (v0.178.0-alpha.5)
+     /tmp/probe
+
+─────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+─────────────────────────────────────────────────────────────
+  gpt-5 default · /tmp/probe
+  ← for agents · ? for shortcuts
