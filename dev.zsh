@@ -99,13 +99,13 @@ _dev_config_problems() {
     done < "$file"
 }
 
-# Refuses a value that would break where it is used; the message says why.
 # ai_cmd reaches sh -c unquoted (flags in ai_args are split from it), so it
 # may only be a command name or a path: anything else would run as syntax.
 _dev_ai_cmd_ok() {
     [[ "$1" =~ '^[A-Za-z0-9_.~/+][A-Za-z0-9_.~/+-]*$' ]]
 }
 
+# Refuses a value that would break where it is used; the message says why.
 _dev_config_check() {
     local key="$1" value="$2"
     if [[ "$value" == *$'\n'* ]]; then
