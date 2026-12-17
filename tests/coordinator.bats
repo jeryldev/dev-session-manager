@@ -221,6 +221,14 @@ agent_cmd() {
     [ "$(tmux show-options -w -t '=dev-myrepo-grid:2' -v @dev_agent_sid)" = "$tab2" ]
 }
 
+@test "reset of a coordinator that never ran offers no old conversation" {
+    grid_with_feat
+    agent_cmd reset coordinator
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"new conversation"* ]]
+    [[ "$output" != *"--resume"* ]]
+}
+
 @test "after reset, an agy coordinator starts without --continue once" {
     # The tmux server's environment is the agents': set before it starts.
     unset DEV_AGENT_LAUNCH_CMD

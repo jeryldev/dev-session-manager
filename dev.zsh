@@ -828,6 +828,19 @@ _dev_coordinator_name() {
     print -r -- "coord-${1#${DEV_SESSION_PREFIX}}"
 }
 
+# The coordinator's current conversation id, if it ever ran: from its
+# session, or else the id its key derives, when that conversation is on disk.
+# Empty for one never started, so nobody is told to resume nothing.
+_dev_coordinator_old_sid() {
+    local name="$1" key="$2" sid
+    sid="$(tmux show-options -w -t "=${name}:" -qv @dev_agent_sid 2>/dev/null)"
+    if [[ -z "$sid" ]]; then
+        sid="$(_dev_agent_sid "$key")"
+        [[ -n "$(_dev_claude_conversation_file "$sid")" ]] || sid=""
+    fi
+    print -r -- "$sid"
+}
+
 _dev_grid_build() {
     local repo session_name="" stamp filter="" limit=""
     while (( $# )); do
@@ -1361,14 +1374,8 @@ _dev_grid_kill() {
             fi
         done || return 1
         # The coordinator's conversation too: kept forever, it only grows.
-        # Its old id is worth printing only if it ever ran: running now, or
-        # with a conversation on disk.
         key="$(_dev_coordinator_key "$repo")"
-        old="$(tmux show-options -w -t "=${coord}:" -qv @dev_agent_sid 2>/dev/null)"
-        if [[ -z "$old" ]]; then
-            old="$(_dev_agent_sid "$key")"
-            [[ -n "$(_dev_claude_conversation_file "$old")" ]] || old=""
-        fi
+        old="$(_dev_coordinator_old_sid "$coord" "$key")"
         _dev_agent_next_generation "$key" --fresh || return 1
         if [[ "${$(_dev_agent_cfg ai_cmd):t}" == claude && -n "$old" ]]; then
             resumes+=("claude --resume ${old}   (the coordinator)$(_dev_conversation_line "$(_dev_conversation_summary "$old")" | sed 's/^/   /')")
@@ -2965,9 +2972,8 @@ _dev_coordinator_reset() {
         echo -e "${RED}Error: the coordinator runs ai_cmd; set it with 'dev config set ai_cmd <tool>'${NC}"
         return 1
     fi
-    local name="$(_dev_coordinator_name "$grid_session")" key="$(_dev_coordinator_key "$repo")" old
-    old="$(tmux show-options -w -t "=${name}:" -qv @dev_agent_sid 2>/dev/null)"
-    [[ -n "$old" ]] || old="$(_dev_agent_sid "$key")"
+    local name="$(_dev_coordinator_name "$grid_session")" key="$(_dev_coordinator_key "$repo")"
+    local old="$(_dev_coordinator_old_sid "$name" "$key")"
     if tmux has-session -t "=${name}" 2>/dev/null; then
         if (( ! force )); then
             echo -e "${RED}Error: the coordinator is running; /exit it first, or pass --force to stop it${NC}"
@@ -2978,7 +2984,7 @@ _dev_coordinator_reset() {
     _dev_agent_next_generation "$key" --fresh || return 1
     local ai_cmd="$(_dev_agent_cfg ai_cmd)"
     echo -e "${GREEN}✓ The coordinator's next start (${ai_cmd}) is a new conversation${NC}"
-    [[ "${ai_cmd:t}" == claude ]] && echo -e "  The old one is kept: ${BLUE}claude --resume ${old}${NC}"
+    [[ "${ai_cmd:t}" == claude && -n "$old" ]] && echo -e "  The old one is kept: ${BLUE}claude --resume ${old}${NC}"
     return 0
 }
 
