@@ -89,6 +89,30 @@ classify_edited() {
     [ "$output" = "waiting" ]
 }
 
+# Captured from claude 2.1.351 on a throwaway tmux server: its hints are
+# lowercase ("enter to confirm"), and its permission prompt and question
+# panel say neither "Enter to confirm" nor show the input box.
+@test "claude 2.1.351's trust dialog, permission prompt and question panel read as waiting" {
+    classify claude-2.1.351-waiting-trust.txt
+    [ "$output" = "waiting" ]
+    classify claude-2.1.351-waiting-permission.txt
+    [ "$output" = "waiting" ]
+    classify claude-2.1.351-waiting-question.txt
+    [ "$output" = "waiting" ]
+}
+
+@test "an idle claude 2.1.351 screen reads as idle, before and after a reply" {
+    classify claude-2.1.351-idle.txt
+    [ "$output" = "idle" ]
+    classify claude-2.1.351-idle-after-reply.txt
+    [ "$output" = "idle" ]
+}
+
+@test "a reply that mentions esc to cancel leaves an idle screen idle" {
+    classify_edited claude-2.1.351-idle-after-reply.txt 11 "⏺ Press esc to cancel. Do you want to proceed?"
+    [ "$output" = "idle" ]
+}
+
 @test "a screen it cannot read is unknown, never a guessed idle" {
     # US-26 / plan: an unknown screen must stay unknown.
     classify unknown-screen.txt
@@ -821,6 +845,18 @@ SH
     local i
     for i in $(seq 1 50); do grep -qx 1 "$BATS_TEST_TMPDIR/typed" 2>/dev/null && break; sleep 0.1; done
     grep -qx 1 "$BATS_TEST_TMPDIR/typed"
+}
+
+@test "send refuses claude 2.1.351's permission prompt, and types nothing" {
+    grid_with_feat
+    dialog_agent claude-2.1.351-waiting-permission.txt
+    agent_cmd "$REPO" start 2
+    wait_tab2_state waiting
+    agent_cmd "$REPO" send 2 "1"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"waiting for an answer"*"Do you want to proceed?"* ]]
+    sleep 0.5
+    [ ! -s "$BATS_TEST_TMPDIR/typed" ]
 }
 
 @test "start --brief never answers the agent's opening question with the brief" {

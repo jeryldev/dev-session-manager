@@ -1,0 +1,40 @@
+ ▐▛███▛█   Claude Code v2.1.351
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/dsmcap5fBn
+
+
+❯ Run the shell command date using the Bash tool. Do nothing else.
+
+⏺ Bash(date)
+  ⎿  Fri Dec 18 00:13:57 PST 2026
+
+⏺ The command returned Fri Dec 18 00:13:57 PST 2026.
+
+✻ Baked for 9s · done 12:13 AM
+
+❯ Now run: mkdir newdir   (Bash tool). Nothing else.
+
+⏺ Bash(mkdir newdir)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the AskUserQuestion tool to ask me one question: which colour do I prefer, red or blue? Do nothing else.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Colour
+
+  Which colour do you prefer, red or blue?
+  ❯ 1. Red
+       Prefer red
+    2. Blue
+       Prefer blue
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel
+
+
+
+
+
+
+
+

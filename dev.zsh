@@ -2587,7 +2587,19 @@ _dev_agent_screen_state() {
         return
     fi
     local -a lines=("${(@f)screen}")
-    local box="$(_dev_agent_screen_box "${lines[@]}")" i
+    # A dialog's key hints are its last line; claude 2.1.351 writes them in
+    # lowercase ("enter to confirm · esc to cancel") and its permission prompt
+    # and question panel end "... · esc to cancel". Only the last line: a
+    # reply in the transcript may say the same words.
+    local i last=""
+    for (( i = ${#lines}; i >= 1; i-- )); do
+        [[ -n "${lines[i]//[[:space:]]/}" ]] && { last="${(L)lines[i]}"; break; }
+    done
+    if [[ "$last" == *"enter to confirm"* || "$last" == *"esc to cancel"* ]]; then
+        print -r -- waiting
+        return
+    fi
+    local box="$(_dev_agent_screen_box "${lines[@]}")"
     if (( ! box )); then
         print -r -- unknown
         return
