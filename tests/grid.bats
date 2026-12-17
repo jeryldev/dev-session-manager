@@ -186,6 +186,27 @@ teardown() {
     [[ "$output" == *"1 changed"* ]]
 }
 
+# The dashboard and watch read every tab's status every few seconds. A plain
+# git status takes index.lock to refresh the index, and an agent's commit in
+# that worktree then fails on the lock.
+@test "the workspace status read never takes git's optional locks" {
+    local repo; repo="$(make_repo)"
+    local real_git; real_git="$(command -v git)"
+    mkdir -p "$BATS_TEST_TMPDIR/git-spy"
+    cat > "$BATS_TEST_TMPDIR/git-spy/git" <<SH
+#!/bin/sh
+printf '%s|%s\n' "\${GIT_OPTIONAL_LOCKS:-}" "\$*" >> '$BATS_TEST_TMPDIR/git-calls'
+exec '$real_git' "\$@"
+SH
+    chmod +x "$BATS_TEST_TMPDIR/git-spy/git"
+    run env PATH="$BATS_TEST_TMPDIR/git-spy:$PATH" zsh -c 'source "$1" 2>/dev/null; _dev_workspace_git "$2"; print -r -- "$branch $changes"' _ "$DEV_ZSH" "$repo" </dev/null
+    [ "$status" -eq 0 ]
+    [ "$output" = "main 0" ]
+    [ -s "$BATS_TEST_TMPDIR/git-calls" ]
+    # Every call the read makes, not only status: none may take the lock.
+    ! grep -v '^0|' "$BATS_TEST_TMPDIR/git-calls"
+}
+
 @test "dev grid status without a grid for this repo is an error" {
     # US-18.4
     local repo; repo="$(make_repo)"

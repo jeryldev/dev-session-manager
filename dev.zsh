@@ -363,6 +363,10 @@ _dev_tmux_literal() {
 # workspace look safe to remove.
 _dev_workspace_git() {
     local workspace="$1" porcelain
+    # Read every few seconds by the dashboard and watch, beside agents that
+    # commit in the same worktree: a status that refreshes the index takes
+    # index.lock, and their commit then fails on it.
+    local -x GIT_OPTIONAL_LOCKS=0
     if [[ ! -d "$workspace" ]]; then
         branch="-" changes="missing"
         return 1
