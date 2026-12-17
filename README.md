@@ -413,7 +413,8 @@ Supported tools:
 | [OpenAI Codex](https://github.com/openai/codex) | `codex` |
 | [Aider](https://github.com/paul-gauthier/aider) | `aider` |
 
-Any terminal tool works as `ai_cmd` (one word; flags in `ai_args`, or `ai_args_<tool>` for flags
+Any terminal tool works as `ai_cmd` (one word, a command name or path: letters, digits and
+`. _ - + / ~`; flags in `ai_args`, or `ai_args_<tool>` for flags
 that apply to one tool only), and through it any model that tool can reach. `claude`, `agy` and
 `kimi` have first-class support for resuming a tab's conversation (`--resume` / `--session-id` for
 `claude`, `--continue` for `agy` and `kimi`, which start a new conversation only when there is
@@ -442,7 +443,7 @@ variable overrides the file for as long as it is set.
 |---------|----------|---------|-------------|
 | `home_dir` | `DEV_HOME_DIR` | `~/code` | Base directory for `dev <name>` windows |
 | `windows` | `DEV_WINDOWS` | `editor,server,test,shell` | Windows `dev <name>` creates |
-| `ai_cmd` | `DEV_AI_CMD` | `claude` | AI tool for `prefix + a` (one word) |
+| `ai_cmd` | `DEV_AI_CMD` | `claude` | AI tool for `prefix + a` (one word: a command name or path) |
 | `ai_args` | `DEV_AI_ARGS` | `--enable-auto-mode` for claude, `--mode auto` for agy, `--auto` for kimi, none otherwise | Flags for the AI tool |
 | `ai_args_claude`, `ai_args_agy`, `ai_args_kimi` | `DEV_AI_ARGS_CLAUDE`, `DEV_AI_ARGS_AGY`, `DEV_AI_ARGS_KIMI` | unset | Flags for one tool only; override `ai_args`, so a switch to another tool never inherits them |
 | `ssh_key` | `DEV_SSH_KEY` | unset | Key to `ssh-add` before the AI tool starts |

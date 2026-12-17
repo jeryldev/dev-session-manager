@@ -358,6 +358,17 @@ run_launch() {
     [ "$output" = "$CODE/myrepo-{sid}" ]
 }
 
+# DEV_AI_CMD and a hand-edited config file never pass dev config set's check.
+@test "an ai_cmd with shell syntax from the environment runs nothing" {
+    grid_with_feat
+    export DEV_AI_CMD="true;>$BATS_TEST_TMPDIR/pwned"
+    agent_command "$(pane_of '=dev-myrepo-grid:2')"
+    run sh -c "$output"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ai_cmd"* ]]
+    [ ! -e "$BATS_TEST_TMPDIR/pwned" ]
+}
+
 @test "the agent key runs the agent entry point, not a baked-in command" {
     # The popup's shell script carries no per-workspace values, so nothing
     # typed, named or configured is ever spliced into it.

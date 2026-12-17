@@ -100,6 +100,12 @@ _dev_config_problems() {
 }
 
 # Refuses a value that would break where it is used; the message says why.
+# ai_cmd reaches sh -c unquoted (flags in ai_args are split from it), so it
+# may only be a command name or a path: anything else would run as syntax.
+_dev_ai_cmd_ok() {
+    [[ "$1" =~ '^[A-Za-z0-9_.~/+][A-Za-z0-9_.~/+-]*$' ]]
+}
+
 _dev_config_check() {
     local key="$1" value="$2"
     if [[ "$value" == *$'\n'* ]]; then
@@ -110,6 +116,10 @@ _dev_config_check() {
         ai_cmd)
             if [[ "$value" == *[[:space:]]* ]]; then
                 echo -e "${RED}Error: ai_cmd is one word; put flags in ai_args${NC}"
+                return 1
+            fi
+            if ! _dev_ai_cmd_ok "$value"; then
+                echo -e "${RED}Error: ai_cmd is a command name or path (letters, digits, . _ - + / ~), not '${value}'${NC}"
                 return 1
             fi
             ;;
@@ -2148,6 +2158,10 @@ _dev_validate_ai_cmd() {
         echo -e "${RED}Error: DEV_AI_CMD cannot contain spaces ('${ai_cmd}'); put flags in DEV_AI_ARGS${NC}"
         return 1
     fi
+    if ! _dev_ai_cmd_ok "$ai_cmd"; then
+        echo -e "${RED}Error: DEV_AI_CMD is a command name or path, not '${ai_cmd}'${NC}"
+        return 1
+    fi
     return 0
 }
 
@@ -2368,6 +2382,11 @@ _dev_agent_command() {
         # quoted. A failing launcher is not retried as plain claude.
         # One pass: a path containing "{sid}" keeps it, inside its quotes.
         out+="$(_dev_fill_template "$launch" ws "${(qq)ws_id}" path "${(qq)workspace}" sid "${(qq)sid}")"
+    elif ! _dev_ai_cmd_ok "$ai_cmd"; then
+        # From DEV_AI_CMD or a hand-edited config: dev config set never lets
+        # one through.
+        local refused="dev: ai_cmd is a command name or path, not: ${ai_cmd}"
+        out+="echo ${(qq)refused} >&2; exit 1"
     else
         local base="${ai_cmd}${ai_args:+ $ai_args}"
         local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"

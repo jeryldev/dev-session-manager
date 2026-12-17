@@ -68,6 +68,25 @@ executed_dev() {
     [ ! -f "$CONFIG" ]
 }
 
+# ai_cmd reaches sh -c unquoted, so anything but a command name or path
+# would run as shell syntax.
+@test "ai_cmd with shell syntax is refused" {
+    local value
+    for value in 'claude;id' '$(id)' 'a|b' 'a&b' "'x'" '*' '-x' 'a>b' 'a`id`'; do
+        dev_cmd config set ai_cmd "$value"
+        [ "$status" -ne 0 ] || { echo "accepted: $value"; return 1; }
+        [[ "$output" == *"ai_cmd"* ]]
+        [ ! -f "$CONFIG" ]
+    done
+}
+
+@test "ai_cmd as a path is accepted" {
+    dev_cmd config set ai_cmd '~/bin/my-claude'
+    [ "$status" -eq 0 ]
+    dev_cmd config set ai_cmd '/opt/tools/claude-2.1_x+y'
+    [ "$status" -eq 0 ]
+}
+
 @test "a window list tmux cannot use is refused" {
     dev_cmd config set windows "a,b.c"
     [ "$status" -ne 0 ]
