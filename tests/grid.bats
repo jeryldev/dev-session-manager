@@ -547,6 +547,34 @@ grid_cmd() {
     [ "$(windows dev-myrepo-grid)" = $'1 myrepo\n2 api' ]
 }
 
+@test "opening a tab at a taken number fails and leaves that tab's identity alone" {
+    # A failed new-window used to fall through to the stamp, which then landed
+    # on the tab already at that number: its agent started in another worktree.
+    local repo; repo="$(make_repo)"
+    git -C "$repo" worktree add -q -b a "$CODE/myrepo-a"
+    git -C "$repo" worktree add -q -b b "$CODE/myrepo-b"
+    run_grid "$repo"
+    local before_key; before_key="$(text_opt -w -t '=dev-myrepo-grid:2' @dev_agent_key)"
+    run zsh -c 'source "$1" 2>/dev/null; _dev_grid_open_tab dev-myrepo-grid 2 "$2" "$3"' _ "$DEV_ZSH" "$CODE/myrepo-b" "$repo" </dev/null
+    [ "$status" -eq 1 ]
+    [ "$(text_opt -w -t '=dev-myrepo-grid:2' @dev_workspace)" = "$CODE/myrepo-a" ]
+    [ "$(text_opt -w -t '=dev-myrepo-grid:2' @dev_agent_key)" = "$before_key" ]
+    [ "$(windows dev-myrepo-grid)" = $'1 myrepo\n2 myrepo-a\n3 myrepo-b' ]
+}
+
+@test "a grid build whose tab number is taken stamps no other tab" {
+    # Something (here a hook) takes number 2 before the build reaches it; the
+    # build must not stamp that window with the second worktree.
+    local repo; repo="$(make_repo)"
+    git -C "$repo" worktree add -q -b a "$CODE/myrepo-a"
+    start_isolated_server keepalive
+    tmux set-hook -g after-new-session 'new-window -d -t :2 -n intruder'
+    run_grid "$repo"
+    [ "$(tmux display-message -p -t '=dev-myrepo-grid:2' '#{window_name}')" = intruder ]
+    [ -z "$(tmux show-options -w -t '=dev-myrepo-grid:2' -qv @dev_workspace)" ]
+    [[ "$output" == *"myrepo-a"* ]]
+}
+
 @test "sync with nothing new says so" {
     # US-19.4
     local repo; repo="$(make_repo)"

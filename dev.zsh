@@ -894,10 +894,14 @@ _dev_grid_build() {
     [[ -n "$limit" ]] && tmux set-option -t "=${session_name}:" @dev_grid_limit "$limit"
     _dev_stamp_workspace "=${session_name}:1" "${paths[1]}" "$repo" "${labels[1]}"
     local i
+    local -a failed=()
     for (( i = 2; i <= ${#paths}; i++ )); do
-        tmux new-window -t "=${session_name}:${i}" -n "$(_dev_tmux_literal "${labels[i]}")" -c "$(_dev_tmux_literal "${paths[i]}")"
-        _dev_stamp_workspace "=${session_name}:${i}" "${paths[i]}" "$repo" "${labels[i]}"
+        _dev_grid_open_tab "$session_name" "$i" "${paths[i]}" "$repo" "${labels[i]}" 2>/dev/null || failed+=("${paths[i]:t}")
     done
+    if (( ${#failed} )); then
+        echo -e "${RED}✗ Could not open a tab for: ${(j:, :)failed}${NC}"
+        echo -e "${YELLOW}Free a tab number and run 'dev grid sync'${NC}"
+    fi
     tmux select-window -t "=${session_name}:1"
     _dev_attach_session "$session_name" "Created $(_dev_plural ${#paths} tab), one per worktree"
 }
@@ -1042,7 +1046,10 @@ _dev_grid_add() {
         wt_path="$(_dev_create_worktree "$repo" "$branch")" || return 1
     fi
 
-    _dev_grid_open_tab "$grid_session" "$free" "$wt_path" "$repo"
+    if ! _dev_grid_open_tab "$grid_session" "$free" "$wt_path" "$repo"; then
+        echo -e "${RED}Error: could not open tab ${free} for ${branch}${NC}"
+        return 1
+    fi
     _dev_grid_show_tab "$grid_session" "$free"
     echo -e "${GREEN}✓ ${branch} is tab ${free}${NC}"
 }
@@ -1148,10 +1155,14 @@ _dev_grid_free_indexes() {
     done
 }
 
+# Stamps the new window by its id, and only once tmux says it made one: a
+# number already taken fails the create, and stamping by number then would
+# give the tab already there another worktree's identity and conversation.
 _dev_grid_open_tab() {
-    local grid_session="$1" index="$2" wt_path="$3" repo="$4" label="${5:-${3:t}}"
-    tmux new-window -d -t "=${grid_session}:${index}" -n "$(_dev_tmux_literal "$label")" -c "$(_dev_tmux_literal "$wt_path")"
-    _dev_stamp_workspace "=${grid_session}:${index}" "$wt_path" "$repo" "$label"
+    local grid_session="$1" index="$2" wt_path="$3" repo="$4" label="${5:-${3:t}}" window_id
+    window_id="$(tmux new-window -d -P -F '#{window_id}' -t "=${grid_session}:${index}" -n "$(_dev_tmux_literal "$label")" -c "$(_dev_tmux_literal "$wt_path")")" || return 1
+    [[ -n "$window_id" ]] || return 1
+    _dev_stamp_workspace "$window_id" "$wt_path" "$repo" "$label"
 }
 
 # Worktrees with no tab (into `added`) and tabs whose directory is gone (into
@@ -1200,15 +1211,20 @@ _dev_grid_sync() {
         echo -e "${YELLOW}Remove tabs with 'dev grid prune' after 'git worktree remove', or close a tab you no longer need${NC}"
         return 1
     fi
-    local i
+    local i rc=0
     for (( i = 1; i <= ${#added}; i++ )); do
         if (( dry_run )); then
             echo "  would add ${added[i]:t} as tab ${free[i]}"
         else
-            _dev_grid_open_tab "$grid_session" "${free[i]}" "${added[i]}" "$repo" "${labels_of[${added[i]}]}"
-            echo -e "${GREEN}✓ ${added[i]:t} is tab ${free[i]}${NC}"
+            if _dev_grid_open_tab "$grid_session" "${free[i]}" "${added[i]}" "$repo" "${labels_of[${added[i]}]}"; then
+                echo -e "${GREEN}✓ ${added[i]:t} is tab ${free[i]}${NC}"
+            else
+                echo -e "${RED}✗ Could not open tab ${free[i]} for ${added[i]:t}${NC}"
+                rc=1
+            fi
         fi
     done
+    return $rc
 }
 
 _dev_grid_prune() {
