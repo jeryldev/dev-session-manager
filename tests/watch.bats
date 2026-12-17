@@ -250,3 +250,23 @@ PY
     run zsh -c 'cd "$1" && source "$2" 2>/dev/null; dev agent watch --for 1 --interval 1 >/dev/null; trap' _ "$REPO" "$DEV_ZSH" </dev/null
     [[ "$output" != *INT* && "$output" != *TERM* ]]
 }
+
+# A value that is not a positive number broke the loop's arithmetic: an
+# --interval of "abc" polled as fast as it could (28 polls in 2 s).
+@test "--interval, --every, --for and --ctx take positive numbers only" {
+    local opt value
+    for opt in --interval --every --for --ctx; do
+        for value in abc 0 -1 '' 1x '1 2' 0.0; do
+            run zsh -c 'cd "$1" && source "$2" 2>/dev/null; shift 2; dev agent watch "$@"' _ "$REPO" "$DEV_ZSH" "$opt" "$value" </dev/null
+            [ "$status" -ne 0 ] || { echo "accepted $opt '$value'"; return 1; }
+            [[ "$output" == *"$opt"*"positive number"* ]] || { echo "$opt '$value': $output"; return 1; }
+            [[ "$output" != *heartbeat* ]]
+        done
+    done
+}
+
+@test "a fractional --interval is a number, and accepted" {
+    run zsh -c 'cd "$1" && source "$2" 2>/dev/null; dev agent watch --interval 0.5 --for 1' _ "$REPO" "$DEV_ZSH" </dev/null
+    [ "$status" -eq 0 ]
+    [[ "$output" == *heartbeat* ]]
+}

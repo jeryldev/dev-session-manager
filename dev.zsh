@@ -352,6 +352,16 @@ _dev_need_value() {
     return 1
 }
 
+# A count of seconds or a percentage given on the command line: digits, with
+# at most one decimal point, and more than zero.
+_dev_positive_number() {
+    if [[ "$2" == (<->|<->.<->|.<->) ]] && (( $2 > 0 )); then
+        return 0
+    fi
+    echo -e "${RED}Error: $1 takes a positive number, not '$2'${NC}" >&2
+    return 1
+}
+
 # A value tmux would otherwise expand as a format (-n, -c, -T, display-message
 # text): `#S` in a path became the session name and the tab opened in $HOME.
 _dev_tmux_literal() {
@@ -3414,18 +3424,25 @@ _dev_agent_watch() {
     # shell, and an INT trap left behind would hijack every later Ctrl-C.
     setopt localoptions localtraps
     zmodload zsh/datetime
-    local interval=10 every=1800 for_secs=0 json=0 notify=0 ctx_limit=90
+    local interval=10 every=1800 for_secs=0 for_given=0 json=0 notify=0 ctx_limit=90
     while (( $# )); do
         case "$1" in
             --interval) _dev_need_value "$1" $# || return 1; interval="$2"; shift 2 ;;
             --every) _dev_need_value "$1" $# || return 1; every="$2"; shift 2 ;;
-            --for) _dev_need_value "$1" $# || return 1; for_secs="$2"; shift 2 ;;
+            --for) _dev_need_value "$1" $# || return 1; for_secs="$2" for_given=1; shift 2 ;;
             --ctx) _dev_need_value "$1" $# || return 1; ctx_limit="$2"; shift 2 ;;
             --json) json=1; shift ;;
             --notify) notify=1; shift ;;
             *) echo -e "${RED}Error: unknown option $1${NC}"; return 1 ;;
         esac
     done
+    # Each feeds the loop's arithmetic: "abc" there is 0, and the watch then
+    # polled as fast as it could.
+    local opt value
+    for opt value in --interval "$interval" --every "$every" --ctx "$ctx_limit"; do
+        _dev_positive_number "$opt" "$value" || return 1
+    done
+    (( for_given )) && { _dev_positive_number --for "$for_secs" || return 1; }
     local repo grid_session
     _dev_agent_grid || return 1
     local watch_cmd="$(_dev_cfg watch_cmd)"
