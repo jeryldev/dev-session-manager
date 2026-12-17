@@ -2307,6 +2307,10 @@ _dev_publish_config() {
 # unlisted tool starts again at the default.
 typeset -ga _DEV_AI_TOOLS=(claude agy kimi)
 
+# How soon an agy or kimi --continue must fail to count as failing at
+# startup, with nothing to continue, rather than as a session that ran.
+typeset -g _DEV_STARTUP_SECS=5
+
 _dev_next_ai_tool() {
     local cur="${1:t}" i
     for (( i = 1; i <= ${#_DEV_AI_TOOLS}; i++ )); do
@@ -2368,16 +2372,24 @@ _dev_agent_command() {
         out+="$launch"
     else
         local base="${ai_cmd}${ai_args:+ $ai_args}"
+        local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"
+        # The kept-aside stderr goes when the session does, however it ends:
+        # a HUP from a killed popup runs the EXIT trap once the agent is gone.
+        local cleanup="trap 'rm -f ${(qq)err}' EXIT; trap 'exit 129' HUP; trap 'exit 143' TERM; "
         if [[ "${ai_cmd:t}" == claude && -n "$sid" ]]; then
             # --resume first: --session-id refuses an id that already exists.
             # The first time there is nothing to resume, and claude says so in
             # red above the new conversation; that is kept aside and shown only
             # if starting the conversation fails too.
-            local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"
-            out+="$base --resume ${(qq)sid} 2>${(qq)err} || $base --session-id ${(qq)sid} || cat ${(qq)err} >&2"
+            out+="${cleanup}$base --resume ${(qq)sid} 2>${(qq)err} || $base --session-id ${(qq)sid} || cat ${(qq)err} >&2"
         elif [[ "${ai_cmd:t}" == (agy|kimi) && -n "$sid" && -z "$(tmux display-message -p -t "$pane" '#{@dev_agent_fresh}')" ]]; then
-            local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"
-            out+="$base --continue 2>${(qq)err} || $base || cat ${(qq)err} >&2"
+            # A fresh conversation only when --continue failed at startup
+            # (nothing to continue here yet): a session that ran and then
+            # exited non-zero must not be followed by a new one, which the
+            # next --continue would resume instead of the work.
+            out+="${cleanup}started=\$(date +%s); $base --continue 2>${(qq)err}; rc=\$?; "
+            out+="if [ \$rc -ne 0 ] && [ \$(( \$(date +%s) - started )) -lt ${_DEV_STARTUP_SECS} ]; then $base; rc=\$?; fi; "
+            out+="[ \$rc -eq 0 ] || cat ${(qq)err} >&2; exit \$rc"
         else
             out+="$base"
         fi

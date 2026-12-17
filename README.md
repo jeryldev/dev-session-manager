@@ -416,7 +416,8 @@ Supported tools:
 Any terminal tool works as `ai_cmd` (one word; flags in `ai_args`, or `ai_args_<tool>` for flags
 that apply to one tool only), and through it any model that tool can reach. `claude`, `agy` and
 `kimi` have first-class support for resuming a tab's conversation (`--resume` / `--session-id` for
-`claude`, `--continue` for `agy` and `kimi`), screen state detection (`working`, `idle`, `waiting`,
+`claude`, `--continue` for `agy` and `kimi`, which start a new conversation only when there is
+nothing to continue, never after a session that exits with an error), screen state detection (`working`, `idle`, `waiting`,
 and context percentage in `dev agent status`, `watch`, and the dashboard), and automatic default
 flags (`--enable-auto-mode` for `claude`, `--mode auto` for `agy`, `--auto` for `kimi`). Other
 tools run without default flags, resume or state detection: their tabs report `unknown`, and

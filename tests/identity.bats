@@ -183,7 +183,7 @@ agent_command() {
     local sid; sid="$(tab_option 2 @dev_agent_sid)"
     agent_command "$(pane_of '=dev-myrepo-grid:2')"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"agy --mode auto --continue 2>"*"|| agy --mode auto || cat "* ]]
+    [[ "$output" == *"agy --mode auto --continue 2>"*"then agy --mode auto; "* ]]
 }
 
 @test "outside a grid agy runs with --mode auto and no --continue" {
@@ -208,7 +208,53 @@ agent_command() {
     export DEV_AI_CMD=kimi
     agent_command "$(pane_of '=dev-myrepo-grid:2')"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"kimi --auto --continue 2>"*"|| kimi --auto || cat "* ]]
+    [[ "$output" == *"kimi --auto --continue 2>"*"then kimi --auto; "* ]]
+}
+
+# The launch command itself, run against a stand-in tool that records each
+# start in $CALLS: whether a fresh conversation follows is behaviour, not the
+# command's shape.
+run_launch() {
+    local tool="$1" script="$2"
+    export TMPDIR="$BATS_TEST_TMPDIR/tmp" CALLS="$BATS_TEST_TMPDIR/calls"
+    mkdir -p "$TMPDIR"
+    printf '#!/bin/sh\necho "$*" >> "$CALLS"\n%s\n' "$script" > "$BATS_TEST_TMPDIR/stub-bin/$tool"
+    export DEV_AI_CMD="$tool"
+    agent_command "$(pane_of '=dev-myrepo-grid:2')"
+    local cmd="$output"
+    run sh -c "$cmd" </dev/null
+}
+
+@test "an agy or kimi tab whose --continue fails at startup starts a fresh conversation" {
+    grid_with_feat
+    local tool
+    for tool in agy kimi; do
+        rm -f "$BATS_TEST_TMPDIR/calls"
+        run_launch "$tool" 'case "$*" in *--continue*) echo "no previous session" >&2; exit 1 ;; esac; exit 0'
+        [ "$status" -eq 0 ]
+        [ "$(wc -l < "$CALLS" | tr -d ' ')" -eq 2 ]
+        [[ "$(sed -n 2p "$CALLS")" != *--continue* ]]
+    done
+}
+
+# A session that ran and then exited non-zero was followed by a fresh
+# conversation, silently: the next start resumed that one, not the work.
+@test "an agy session that ends non-zero is not followed by a fresh conversation" {
+    grid_with_feat
+    run_launch agy 'sleep 6; echo "crashed" >&2; exit 3'
+    [ "$status" -eq 3 ]
+    [ "$(wc -l < "$CALLS" | tr -d ' ')" -eq 1 ]
+    [[ "$output" == *crashed* ]]
+}
+
+@test "the launcher leaves no .err file behind when the session ends" {
+    grid_with_feat
+    local tool
+    for tool in agy kimi claude; do
+        run_launch "$tool" 'echo "said something" >&2; exit 0'
+        [ "$status" -eq 0 ]
+        [ -z "$(ls -A "$TMPDIR")" ] || { echo "$tool left: $(ls -A "$TMPDIR")"; return 1; }
+    done
 }
 
 @test "outside a grid kimi runs with --auto and no --continue" {
