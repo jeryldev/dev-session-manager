@@ -3164,10 +3164,21 @@ _dev_agent_send() {
     # Keys typed while the agent shows a question answer it: "2 tests fail"
     # would pick option 2, and Enter on a trust dialog can pick "No, exit".
     local screen="$(tmux capture-pane -p -t "=${session}:" 2>/dev/null)"
-    if (( ! force )) && [[ "$(print -r -- "$screen" | _dev_agent_screen_state)" == waiting ]]; then
+    local state="$(print -r -- "$screen" | _dev_agent_screen_state)"
+    if (( ! force )) && [[ "$state" == waiting ]]; then
         local question="$(print -r -- "$screen" | _dev_agent_screen_question)"
         echo -e "${RED}Not sent: tab ${index}'s agent is waiting for an answer${question:+ (${question})}${NC}"
         echo -e "${YELLOW}Answer it in its popup (prefix a), or pass --force to type into it anyway${NC}"
+        return 1
+    fi
+    # A tool whose screens dev knows reads unknown when it shows one dev has
+    # not seen, such as a new version's permission prompt, and keys typed
+    # there answer it. Another tool's screen is never read, so it is sent.
+    local tool="$(tmux show-options -w -t "=${grid_session}:${index}" -qv @dev_ai_cmd)"
+    tool="${${tool:-$(_dev_agent_cfg ai_cmd)}:t}"
+    if (( ! force )) && [[ "$state" == unknown ]] && (( ${_DEV_AI_TOOLS[(Ie)$tool]} )); then
+        echo -e "${RED}Not sent: dev cannot read tab ${index}'s ${tool} screen, which may be asking something${NC}"
+        echo -e "${YELLOW}Look in its popup (prefix a), or pass --force to type into it anyway${NC}"
         return 1
     fi
 

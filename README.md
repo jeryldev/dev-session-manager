@@ -128,7 +128,8 @@ dev agent start 2 --cmd agy   # start tab 2's agent using Antigravity CLI (other
 dev agent start 2 -- --model opus        # flags for tab 2's agent, kept for its later starts
 dev agent send 2 "run the tests"         # typed, submitted, and confirmed to have arrived
 dev agent send 2 --file brief.md         # long briefs go by file; one short line points at it
-                              # never typed into a question the agent is asking (--force to answer it)
+                              # never typed into a question the agent is asking, nor into a claude,
+                              # agy or kimi screen dev cannot read (--force to type anyway)
 dev agent watch --notify      # one line per change (working → waiting, idle, dead, unknown), a
                               # heartbeat every 30 min, and a last line when it stops; --json too
 dev agent reset 2             # tab 2's next agent starts a new conversation, without saved flags

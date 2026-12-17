@@ -338,9 +338,11 @@ SH
     export DEV_AGENT_LAUNCH_CMD="sh '$BATS_TEST_TMPDIR/wrap-agent.sh'"
 }
 
-# Takes the keys and shows nothing: the brief that silently never arrived.
+# Shows an empty input box, takes the keys and shows nothing more: the brief
+# that silently never arrived. The box keeps its screen readable (idle): send
+# refuses a claude whose screen it cannot read.
 swallowing_agent() {
-    export DEV_AGENT_LAUNCH_CMD="stty -echo; exec cat >/dev/null"
+    export DEV_AGENT_LAUNCH_CMD="stty -echo; printf '────\\n❯ '; exec cat >/dev/null"
 }
 
 @test "a short message is typed, submitted and confirmed" {
@@ -730,12 +732,12 @@ grid_kill() {
 
 # ─── typing into an agent that is asking something ───
 
-# Shows claude's trust dialog and records whatever is typed into it: a brief
-# typed there would answer the dialog.
+# Shows claude's trust dialog (or another captured screen) and records
+# whatever is typed into it: a brief typed there would answer the dialog.
 dialog_agent() {
     cat > "$BATS_TEST_TMPDIR/dialog-agent.sh" <<SH
 stty -echo 2>/dev/null
-awk 'NF { last = NR } { line[NR] = \$0 } END { for (i = 1; i <= last; i++) print line[i] }' '$FIXTURES/claude-2.1.286-waiting-trust.txt'
+awk 'NF { last = NR } { line[NR] = \$0 } END { for (i = 1; i <= last; i++) print line[i] }' '$FIXTURES/${1:-claude-2.1.286-waiting-trust.txt}'
 exec cat > '$BATS_TEST_TMPDIR/typed'
 SH
     export DEV_AGENT_LAUNCH_CMD="sh '$BATS_TEST_TMPDIR/dialog-agent.sh'"
@@ -759,6 +761,62 @@ SH
     agent_cmd "$REPO" start 2
     wait_tab2_state waiting
     agent_cmd "$REPO" send 2 1 --force --no-confirm
+    [ "$status" -eq 0 ]
+    local i
+    for i in $(seq 1 50); do grep -qx 1 "$BATS_TEST_TMPDIR/typed" 2>/dev/null && break; sleep 0.1; done
+    grep -qx 1 "$BATS_TEST_TMPDIR/typed"
+}
+
+# A claude, agy or kimi screen dev cannot read may be a dialog it has not
+# seen before (a new version's permission prompt): typing there answers it.
+@test "send refuses a claude agent whose screen it cannot read, and types nothing" {
+    grid_with_feat
+    dialog_agent unknown-screen.txt
+    agent_cmd "$REPO" start 2
+    wait_tab2_state unknown
+    agent_cmd "$REPO" send 2 "2 tests still fail"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"cannot read"*"--force"* ]]
+    sleep 0.5
+    [ ! -s "$BATS_TEST_TMPDIR/typed" ]
+}
+
+@test "send refuses an unreadable screen for agy and kimi tabs too" {
+    grid_with_feat
+    dialog_agent unknown-screen.txt
+    local tool
+    for tool in agy kimi; do
+        tmux set-option -w -t '=dev-myrepo-grid:2' @dev_ai_cmd "$tool"
+        agent_cmd "$REPO" start 2
+        wait_tab2_state unknown
+        agent_cmd "$REPO" send 2 "hello"
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"cannot read"* ]]
+        tmux kill-session -t "=$(agent_sessions | cut -d'|' -f1)"
+    done
+    [ ! -s "$BATS_TEST_TMPDIR/typed" ]
+}
+
+@test "send --force types into an agent whose screen it cannot read" {
+    grid_with_feat
+    dialog_agent unknown-screen.txt
+    agent_cmd "$REPO" start 2
+    wait_tab2_state unknown
+    agent_cmd "$REPO" send 2 1 --force --no-confirm
+    [ "$status" -eq 0 ]
+    local i
+    for i in $(seq 1 50); do grep -qx 1 "$BATS_TEST_TMPDIR/typed" 2>/dev/null && break; sleep 0.1; done
+    grep -qx 1 "$BATS_TEST_TMPDIR/typed"
+}
+
+# Another tool's screen is never read, so unknown is all it can be.
+@test "send still types into another tool's agent, whose screen is never read" {
+    grid_with_feat
+    dialog_agent unknown-screen.txt
+    tmux set-option -w -t '=dev-myrepo-grid:2' @dev_ai_cmd codex
+    agent_cmd "$REPO" start 2
+    wait_tab2_state unknown
+    agent_cmd "$REPO" send 2 1 --no-confirm
     [ "$status" -eq 0 ]
     local i
     for i in $(seq 1 50); do grep -qx 1 "$BATS_TEST_TMPDIR/typed" 2>/dev/null && break; sleep 0.1; done
