@@ -131,10 +131,113 @@ coordinators() {
 }
 
 @test "dev grid kill takes the coordinator with it" {
+    coordinator_showing claude-2.1.286-idle.txt
     grid_with_feat
     press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    wait_coordinator_state idle
     run zsh -c 'cd "$1" && source "$2" 2>/dev/null; dev grid kill' _ "$REPO" "$DEV_ZSH" </dev/null
     [ -z "$(coordinators)" ]
+}
+
+# ─── the coordinator in grid kill and reset ───
+
+# A coordinator that shows a captured screen and stays up. Before the grid is
+# built: agents take their environment from the tmux server's.
+coordinator_showing() {
+    export DEV_AGENT_LAUNCH_CMD="awk 'NF { last = NR } { line[NR] = \$0 } END { for (i = 1; i <= last; i++) print line[i] }' '$PROJECT_ROOT/tests/fixtures/agent-screens/$1'; exec sleep 600"
+}
+
+coordinator_name() { coordinators | cut -d'|' -f2; }
+
+wait_coordinator_state() {
+    local i
+    for i in $(seq 1 100); do
+        [ "$(tmux capture-pane -p -t "=$(coordinator_name):" 2>/dev/null |
+            zsh -c 'source "$1" 2>/dev/null; _dev_agent_screen_state' _ "$DEV_ZSH")" = "$1" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+grid_kill() {
+    run zsh -c 'cd "$1" && source "$2" 2>/dev/null; shift 2; dev grid kill "$@"' _ "$REPO" "$DEV_ZSH" "$@" </dev/null
+}
+
+agent_cmd() {
+    run zsh -c 'cd "$1" && source "$2" 2>/dev/null; shift 2; dev agent "$@"' _ "$REPO" "$DEV_ZSH" "$@" </dev/null
+}
+
+@test "grid kill refuses while the coordinator is busy, off a terminal" {
+    coordinator_showing claude-2.1.286-working.txt
+    grid_with_feat
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    wait_coordinator_state working
+    grid_kill
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"coordinator"*"working"*"--force"* ]]
+    tmux has-session -t '=dev-myrepo-grid'
+    [ -n "$(coordinators)" ]
+}
+
+@test "grid kill --fresh gives the coordinator a new conversation" {
+    grid_with_feat
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    local name before; name="$(coordinator_name)"
+    before="$(tmux show-options -w -t "=${name}:" -v @dev_agent_sid)"
+    grid_kill --fresh --force
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"claude --resume ${before}"* ]]
+    run_grid "$REPO"
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    local after; after="$(tmux show-options -w -t "=${name}:" -v @dev_agent_sid)"
+    [[ "$after" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-5 ]]
+    [ "$after" != "$before" ]
+}
+
+@test "dev agent reset coordinator refuses a running coordinator without --force" {
+    grid_with_feat
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    local name before; name="$(coordinator_name)"
+    before="$(tmux show-options -w -t "=${name}:" -v @dev_agent_sid)"
+    agent_cmd reset coordinator
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"coordinator"*"--force"* ]]
+    [ "$(tmux show-options -w -t "=${name}:" -v @dev_agent_sid)" = "$before" ]
+}
+
+@test "dev agent reset coordinator --force starts it anew in a new conversation" {
+    grid_with_feat
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    local name before tab2; name="$(coordinator_name)"
+    before="$(tmux show-options -w -t "=${name}:" -v @dev_agent_sid)"
+    tab2="$(tmux show-options -w -t '=dev-myrepo-grid:2' -v @dev_agent_sid)"
+    agent_cmd reset coordinator --force
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"claude --resume ${before}"* ]]
+    [ -z "$(coordinators)" ]
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    [ "$(tmux show-options -w -t "=${name}:" -v @dev_agent_sid)" != "$before" ]
+    # The tabs keep their conversations.
+    [ "$(tmux show-options -w -t '=dev-myrepo-grid:2' -v @dev_agent_sid)" = "$tab2" ]
+}
+
+@test "after reset, an agy coordinator starts without --continue once" {
+    # The tmux server's environment is the agents': set before it starts.
+    unset DEV_AGENT_LAUNCH_CMD
+    export DEV_AI_CMD=agy
+    grid_with_feat
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    agent_cmd reset coordinator --force
+    [ "$status" -eq 0 ]
+    press_coordinator "$(pane_of '=dev-myrepo-grid:1')"
+    local i screen
+    for i in $(seq 1 50); do
+        screen="$(tmux capture-pane -p -t "=$(coordinator_name):")"
+        [[ "$screen" == *"stub agy"* ]] && break
+        sleep 0.1
+    done
+    [[ "$screen" == *"stub agy --mode auto"* ]]
+    [[ "$screen" != *"--continue"* ]]
 }
 
 @test "prefix S and prefix O are bound, and stay off a user's keys" {

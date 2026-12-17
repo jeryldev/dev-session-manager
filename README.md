@@ -105,8 +105,10 @@ dev grid close 3        # close tab 3 and its popups; its worktree is kept
 dev grid remove 3       # delete tab 3's worktree and close the tab (asks first; branch kept)
 dev grid sync           # a tab for each new worktree; existing tab numbers never change
 dev grid prune          # close the tabs (and popups) of worktrees that were removed
-dev grid kill           # close the whole grid (asks first if an agent may be busy); each takes --dry-run
-dev grid kill --fresh   # the same, and the next `dev` starts every tab's agent in a new conversation
+dev grid kill           # close the whole grid (asks first if an agent, or the coordinator, may be
+                        # busy); each takes --dry-run
+dev grid kill --fresh   # the same, and the next `dev` starts every tab's agent and the coordinator
+                        # in a new conversation
 ```
 
 `dev grid close` (with no tab: the one it is run in; `prefix + W` in the tab) is for a worktree you
@@ -133,6 +135,7 @@ dev agent send 2 --file brief.md         # long briefs go by file; one short lin
 dev agent watch --notify      # one line per change (working → waiting, idle, dead, unknown), a
                               # heartbeat every 30 min, and a last line when it stops; --json too
 dev agent reset 2             # tab 2's next agent starts a new conversation, without saved flags
+dev agent reset coordinator   # ...or the coordinator's (prefix + S) next start
                               # (--cmd <tool> to also switch its AI tool; --force if it is running)
 dev agent history 2           # every conversation tab 2 has had, newest first: when, title, last
                               # prompt, and the claude --resume that reopens it

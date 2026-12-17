@@ -777,13 +777,31 @@ _dev_stamp_workspace() {
     # differently by version (3.8 doubles a backslash, 3.4 does not).
     [[ -n "$label" ]] && _dev_text_set -w -t "$target" @dev_label "$label"
     tmux set-option -w -t "$target" @dev_ws_id "$(_dev_slug "${wt_path:t}")-${path_hash[1,4]}"
-    _dev_text_set -w -t "$target" @dev_agent_key "dev-grid:${repo}:${wt_path}"
-    tmux set-option -w -t "$target" @dev_agent_sid "$(_dev_agent_sid "dev-grid:${repo}:${wt_path}")"
-    local fresh_mark="$(_dev_agent_generation_file "dev-grid:${repo}:${wt_path}").fresh"
+    _dev_stamp_agent "$target" "dev-grid:${repo}:${wt_path}"
+}
+
+# A window's conversation: its key, the id the key's generation derives, and
+# a one-start skip of --continue left by `dev grid kill --fresh` or a reset
+# whose window was gone.
+_dev_stamp_agent() {
+    local target="$1" key="$2"
+    _dev_text_set -w -t "$target" @dev_agent_key "$key"
+    tmux set-option -w -t "$target" @dev_agent_sid "$(_dev_agent_sid "$key")"
+    local fresh_mark="$(_dev_agent_generation_file "$key").fresh"
     if [[ -e "$fresh_mark" ]]; then
         tmux set-option -w -t "$target" @dev_agent_fresh 1
         rm -f "$fresh_mark"
     fi
+}
+
+# The coordinator's conversation key and session name. Its id comes from the
+# key's generation like a tab's, so --fresh and a reset can move it on.
+_dev_coordinator_key() {
+    print -r -- "dev-grid:${1}:coordinator"
+}
+
+_dev_coordinator_name() {
+    print -r -- "coord-${1#${DEV_SESSION_PREFIX}}"
 }
 
 _dev_grid_build() {
@@ -1277,12 +1295,18 @@ _dev_grid_kill() {
     fi
     local -a busy
     local window_id index doing
+    local coord="$(_dev_coordinator_name "$grid_session")"
     if (( ! force )); then
         tmux list-windows -t "=${grid_session}:" -F '#{window_id} #{window_index}' |
             while read -r window_id index; do
                 doing="$(_dev_agent_doing "$(_dev_tab_agent_state "$window_id")")"
                 [[ -n "$doing" ]] && busy+=("tab ${index}: its agent ${doing}")
             done
+        # The kill takes the coordinator too, and it may be mid-turn.
+        if tmux has-session -t "=${coord}" 2>/dev/null; then
+            doing="$(_dev_agent_doing "$(tmux capture-pane -p -t "=${coord}:" 2>/dev/null | _dev_agent_screen_state)")"
+            [[ -n "$doing" ]] && busy+=("the coordinator: its agent ${doing}")
+        fi
     fi
     if (( ${#busy} )); then
         if [[ ! -t 0 ]]; then
@@ -1312,6 +1336,19 @@ _dev_grid_kill() {
                 resumes+=("claude --resume ${old}$(_dev_conversation_line "$(_dev_conversation_summary "$old")" | sed 's/^/   /')")
             fi
         done || return 1
+        # The coordinator's conversation too: kept forever, it only grows.
+        # Its old id is worth printing only if it ever ran: running now, or
+        # with a conversation on disk.
+        key="$(_dev_coordinator_key "$repo")"
+        old="$(tmux show-options -w -t "=${coord}:" -qv @dev_agent_sid 2>/dev/null)"
+        if [[ -z "$old" ]]; then
+            old="$(_dev_agent_sid "$key")"
+            [[ -n "$(_dev_claude_conversation_file "$old")" ]] || old=""
+        fi
+        _dev_agent_next_generation "$key" --fresh || return 1
+        if [[ "${$(_dev_agent_cfg ai_cmd):t}" == claude && -n "$old" ]]; then
+            resumes+=("claude --resume ${old}   (the coordinator)$(_dev_conversation_line "$(_dev_conversation_summary "$old")" | sed 's/^/   /')")
+        fi
     fi
     _dev_kill_session_tree "$session_id" "${popups[@]}"
     echo -e "${GREEN}✓ Killed ${grid_session} (and $(_dev_plural ${#popups} popup))${NC}"
@@ -1647,6 +1684,7 @@ dev() {
             echo -e "  ${BLUE}dev agent send <t>${NC}  Brief tab t's agent and confirm it arrived (never into an open question)"
             echo -e "  ${BLUE}dev agent watch${NC}    One line per agent change (--notify --json --for <s>)"
             echo -e "  ${BLUE}dev agent reset <t>${NC} Tab t's next agent starts a new conversation, flags cleared (--cmd <tool> --force)"
+            echo -e "  ${BLUE}dev agent reset coordinator${NC} The coordinator's next start is a new conversation (--force)"
             echo -e "  ${BLUE}dev agent history <t>${NC} Tab t's conversations, newest first, each with its claude --resume"
             echo -e "  ${BLUE}dev agent resume <t>${NC} Tab t goes back to an earlier conversation and keeps it ([id] --force)"
             echo -e "  ${BLUE}dev agent switch <t>${NC} Switch tab t's AI tool (claude / agy / kimi)"
@@ -2826,7 +2864,7 @@ _dev_agent_reset() {
         esac
     done
     if [[ -z "$ws" ]]; then
-        echo -e "${RED}Usage: dev agent reset <tab|label|path> [--cmd <tool>] [--force]${NC}"
+        echo -e "${RED}Usage: dev agent reset <tab|label|path|coordinator> [--cmd <tool>] [--force]${NC}"
         return 1
     fi
     if [[ -n "$cmd" ]]; then
@@ -2834,6 +2872,10 @@ _dev_agent_reset() {
     fi
     local repo grid_session index
     _dev_agent_grid || return 1
+    if [[ "$ws" == coordinator ]]; then
+        _dev_coordinator_reset "$force" "$cmd"
+        return
+    fi
     index="$(_dev_agent_resolve "$ws")" || return 1
     local target="=${grid_session}:${index}"
     local ws_id="$(tmux show-options -w -t "$target" -qv @dev_ws_id)"
@@ -2867,6 +2909,33 @@ _dev_agent_reset() {
         echo -e "  The old one is kept: ${BLUE}claude --resume ${old}${NC}"
         echo -e "  To go back to it for good: ${BLUE}dev agent resume ${index}${NC}"
     fi
+    return 0
+}
+
+# `dev agent reset coordinator`: the coordinator's next start (prefix S) is a
+# new conversation. Its session is its only window, so the agy/kimi skip of
+# --continue goes by the key's .fresh mark, as after `dev grid kill --fresh`.
+# Reads repo and grid_session from the caller.
+_dev_coordinator_reset() {
+    local force="$1" cmd="$2"
+    if [[ -n "$cmd" ]]; then
+        echo -e "${RED}Error: the coordinator runs ai_cmd; set it with 'dev config set ai_cmd <tool>'${NC}"
+        return 1
+    fi
+    local name="$(_dev_coordinator_name "$grid_session")" key="$(_dev_coordinator_key "$repo")" old
+    old="$(tmux show-options -w -t "=${name}:" -qv @dev_agent_sid 2>/dev/null)"
+    [[ -n "$old" ]] || old="$(_dev_agent_sid "$key")"
+    if tmux has-session -t "=${name}" 2>/dev/null; then
+        if (( ! force )); then
+            echo -e "${RED}Error: the coordinator is running; /exit it first, or pass --force to stop it${NC}"
+            return 1
+        fi
+        tmux kill-session -t "=${name}" 2>/dev/null
+    fi
+    _dev_agent_next_generation "$key" --fresh || return 1
+    local ai_cmd="$(_dev_agent_cfg ai_cmd)"
+    echo -e "${GREEN}✓ The coordinator's next start (${ai_cmd}) is a new conversation${NC}"
+    [[ "${ai_cmd:t}" == claude ]] && echo -e "  The old one is kept: ${BLUE}claude --resume ${old}${NC}"
     return 0
 }
 
@@ -3479,7 +3548,7 @@ _dev_coordinator() {
         _dev_tell "$client" "No grid here — run 'dev grid' in a repo first"
         return 1
     fi
-    name="coord-${grid_session#${DEV_SESSION_PREFIX}}"
+    name="$(_dev_coordinator_name "$grid_session")"
     if [[ "$(tmux display-message -p -t "$pane" '#{session_name}')" == "$name" ]]; then
         _dev_tell "$client" "Already in the coordinator"
         return 0
@@ -3499,7 +3568,7 @@ _dev_coordinator() {
         _dev_text_set -w -t "=${name}:" @dev_workspace "$repo"
         tmux set-option -w -t "=${name}:" @dev_ws_id "$name"
         tmux set-option -w -t "=${name}:" @dev_popup_kind coordinator
-        tmux set-option -w -t "=${name}:" @dev_agent_sid "$(_dev_sid_for "dev-grid:${repo}:coordinator")"
+        _dev_stamp_agent "=${name}:" "$(_dev_coordinator_key "$repo")"
         local coord_pane="$(tmux display-message -p -t "=${name}:" '#{pane_id}')"
         tmux respawn-pane -k -t "$coord_pane" "zsh ${(qq)DEV_SCRIPT} __agent ${(qq)coord_pane}"
     elif ! tmux has-session -t "=${name}" 2>/dev/null; then
