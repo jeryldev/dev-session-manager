@@ -346,6 +346,18 @@ run_launch() {
     [ "$output" = "$repo" ]
 }
 
+# Filled in one pass: a path that contains "{sid}" is a path, and the id
+# must not be spliced into the middle of its quotes.
+@test "a placeholder inside a filled-in path is left as it is" {
+    local repo; repo="$(make_repo)"
+    git -C "$repo" worktree add -q -b odd "$CODE/myrepo-{sid}"
+    run_grid "$repo"
+    export DEV_AGENT_LAUNCH_CMD="printf %s {path}"
+    agent_command "$(pane_of '=dev-myrepo-grid:2')"
+    run sh -c "$output"
+    [ "$output" = "$CODE/myrepo-{sid}" ]
+}
+
 @test "the agent key runs the agent entry point, not a baked-in command" {
     # The popup's shell script carries no per-workspace values, so nothing
     # typed, named or configured is ever spliced into it.

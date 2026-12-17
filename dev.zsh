@@ -2366,10 +2366,8 @@ _dev_agent_command() {
     if [[ -n "$launch" ]]; then
         # The user's own command, so it runs as written; only the values are
         # quoted. A failing launcher is not retried as plain claude.
-        launch="${launch//\{ws\}/${(qq)ws_id}}"
-        launch="${launch//\{path\}/${(qq)workspace}}"
-        launch="${launch//\{sid\}/${(qq)sid}}"
-        out+="$launch"
+        # One pass: a path containing "{sid}" keeps it, inside its quotes.
+        out+="$(_dev_fill_template "$launch" ws "${(qq)ws_id}" path "${(qq)workspace}" sid "${(qq)sid}")"
     else
         local base="${ai_cmd}${ai_args:+ $ai_args}"
         local err="${TMPDIR:-/tmp}/dev-resume-${sid}.err"
