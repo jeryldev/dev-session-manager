@@ -139,6 +139,12 @@ after closing tmux.
 
 ### Run a local build through review
 
+Press **prefix + F**, select a workspace and press `o` for [one-time setup](docs/factory.md#one-time-project-setup).
+DSM detects project tools, test entry points and existing workflow owners locally.
+Review the commands, then press `y` to save for this clone and its linked worktrees.
+Press `m` first for manual checks only, or Esc to cancel. The CLI equivalent
+is `dev factory onboard`. Saving never starts a job.
+
 With an [automation profile](docs/factory.md#supervised-execution), press
 `n`, enter the goal, choose `l`, then press `x` and confirm. A fresh builder
 works in the selected checkout. Named checks run in order. Only a passing

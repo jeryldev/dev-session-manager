@@ -27,6 +27,7 @@ if F is already in use.
 | `J` / `K`, Page Down / Up | Scroll details one line or page |
 | `h` | Append a handoff to this task |
 | `s`, `r` | Confirm sending the task or a read-only review request to the selected agent |
+| `o` | Review project setup. Choose `m` for manual checks, `y` to save or Esc to cancel |
 | `x` | Confirm a configured foreground run or continue a ready checkpoint in this workspace |
 | `v` | Choose a named profile check, confirm it, inspect its output and return with Enter |
 | Space, `?`, `q` | Refresh, show help, quit |
@@ -79,12 +80,77 @@ modification time. The last check exit and recorded automation state are histori
 worktree, confirm its branch and run `dev factory status` to assess freshness.
 Paths may have moved. No action is automatically resumed.
 
+## One-time project setup
+
+Open **prefix + F** and press `o` on a workspace. Review the tools,
+workflow owners, commands and permissions. Press `y` to save the proposal,
+`m` to preview a manual profile without automation, or Esc to cancel.
+If there is no profile yet, `x` opens this same preview. The first approval
+only saves configuration. Start a task separately.
+
+```sh
+dev factory onboard --preview   # inspect without prompting
+dev factory onboard             # review and confirm in a terminal
+dev factory onboard --manual    # keep checks, leave agent execution off
+dev factory doctor              # see the effective project settings
+```
+
+The first `dev factory run` in an unconfigured clone offers setup and stops.
+Run it again when ready to execute. First-use `run --dry-run` shows the proposal
+only. Once configured, dry runs preview actual task and lane assignments.
+
+DSM stores one private JSON profile per local clone in the user configuration
+directory. All linked worktrees share it. A second clone has its own approval.
+Existing profiles, including hand-written ones, are left untouched. Use
+`dev factory profile` to locate the file and adjust checks or adapters later.
+Profiles stay local. No provider, package manager, project hook, build or test
+is invoked by setup. The board does not rescan manifests on every refresh.
+
+### How DSM chooses a profile
+
+| Local signal | Proposed behavior |
+|---|---|
+| Agent Grid | Keep its controller and require a provisioned linked worktree. Offer only recognized grid-routed checks and a supported primary-checkout merge guard dry run |
+| Harness or RCL | Leave tracked assignments or PR review with the project. Keep automated execution off |
+| `.claude/learning-mode` | Suggest Teach mode with human-led execution, including in linked worktrees |
+| Standalone project with an identified check, its executable and Codex | Suggest two slots, a Codex builder and a fresh read-only Codex reviewer |
+| Missing runner, unknown test entry point or no Codex | Keep automation off. Review available checks and use interactive tools or configure your own adapters |
+
+DSM looks for available Codex, Claude, Kimi and agy executables on the current
+PATH. It never checks subscriptions, login status or quota. Guidance is
+referenced by filename. The generated profile contains no copied instructions,
+script bodies or conversation history.
+
+For ordinary repositories, a tracked `bin/test` or Makefile `test` target
+takes precedence. Otherwise DSM looks for one recognizable test entry point
+in Elixir, Go, Rust, Swift, Python with pytest, Bats or Node projects.
+Node detection checks the test script and package manager declaration or
+lockfile. Conflicting package managers, multiple detected stacks without
+a shared entry point, and unrecognized setups fall back to manual configuration.
+Untracked manifests and external symlinks cannot supply test commands.
+
+The proposal is a starting point. Inspect the project's scripts and dependencies
+before approving. Saving permits future explicit runs of the displayed commands
+across linked worktrees. The underlying code can change on another branch.
+DSM still checks for controllers, learning markers and required files before
+automated execution. Review the profile again if the project's process changes.
+
+### Noninteractive approval
+
+`dev factory onboard --json` returns a proposal and an approval ID, or the
+configured state if a profile already exists. After review, use
+`dev factory onboard --approve ID` in the same checkout. Include `--manual`
+on both commands for a manual plan. A changed branch, proposal, detected tools
+or inspected manifest can invalidate the ID. Preview again if that happens.
+Piping `yes` cannot authorize setup.
+
 ## Supervised execution
 
 This is an opt-in foreground command for a **trusted standalone repository**.
 It needs a local profile, a CLI that can take a prompt on stdin, and at least
 one named check. The [Codex example](../examples/factory/codex.json) is for
-this repository. Run `dev factory profile --init` for a new profile or
+this repository. Use `dev factory onboard` for guided setup,
+`dev factory profile --init` to start with an empty profile or
 `dev factory profile` to locate an existing one. Keep your own check commands.
 Add this property to the JSON object to use a single Codex account.
 
@@ -196,7 +262,7 @@ repository instructions, hooks and checks before authorizing a run.
 
 ## Respect existing controllers
 
-`doctor` looks for `bin/agent-grid` and the `grid-controller`, `harness-task`
+`doctor` looks for `bin/agent-grid`, `docs/rules/harness_workflow.md` and the `grid-controller`, `harness-task`
 and `rcl-converge` skill files in the checkout and primary worktree. These are
 local hints. They do not prove authentication, live assignments or PR readiness.
 

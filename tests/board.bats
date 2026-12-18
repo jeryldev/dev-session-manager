@@ -350,3 +350,69 @@ JSON
     board --attention --json
     [[ "$output" == *'"state": "stale"'* ]]
 }
+
+@test "first x shows setup, Esc cancels, o approves once without starting work" {
+    local profile
+    profile="$(cd "$FEAT" && zsh "$DEV" factory profile | head -1)"
+    echo '{"scripts":{"test":"touch ran"}}' > "$FEAT/package.json"
+    git -C "$FEAT" add package.json
+    git -C "$FEAT" commit -qm node
+    PANE="$(tmux new-session -P -F '#{pane_id}' -d -s setup -x 120 -y 34 "zsh '$DEV' board; exec sleep 120")"
+    wait_text 'feature one'
+    tmux send-keys -t "$PANE" / f e a t Enter x
+    wait_text 'PROJECT SETUP'
+    wait_text 'npm test'
+    tmux send-keys -t "$PANE" Escape
+    wait_text 'o review project setup'
+    [ ! -f "$profile" ]
+    tmux send-keys -t "$PANE" o
+    wait_text 'PROJECT SETUP'
+    tmux send-keys -t "$PANE" y
+    wait_text 'Profile saved'
+    tmux send-keys -t "$PANE" o
+    wait_text 'Already configured'
+    tmux send-keys -t "$PANE" q
+    [ -f "$profile" ]
+    [ ! -e "$FEAT/ran" ]
+    [ ! -e "$XDG_STATE_HOME/dev-session-manager/factory" ]
+    (cd "$ONE" && zsh "$DEV" factory doctor --json) | grep '"configured": true'
+}
+
+@test "setup refuses to save if the check changes under the board preview" {
+    local profile
+    profile="$(cd "$FEAT" && zsh "$DEV" factory profile | head -1)"
+    echo '{"scripts":{"test":"echo original"}}' > "$FEAT/package.json"
+    git -C "$FEAT" add package.json
+    git -C "$FEAT" commit -qm node
+    PANE="$(tmux new-session -P -F '#{pane_id}' -d -s drift -x 120 -y 34 "zsh '$DEV' board; exec sleep 120")"
+    wait_text 'feature one'
+    tmux send-keys -t "$PANE" / f e a t Enter o
+    wait_text 'PROJECT SETUP'
+    echo '{"scripts":{"test":"touch unexpected"}}' > "$FEAT/package.json"
+    tmux send-keys -t "$PANE" y
+    wait_text 'Setup changed'
+    tmux send-keys -t "$PANE" q
+    [ ! -e "$profile" ]
+    [ ! -e "$FEAT/unexpected" ]
+}
+
+@test "setup offers manual checks without enrolling the detected builder" {
+    local profile
+    profile="$(cd "$FEAT" && zsh "$DEV" factory profile | head -1)"
+    echo '{"scripts":{"test":"touch ran"}}' > "$FEAT/package.json"
+    git -C "$FEAT" add package.json
+    git -C "$FEAT" commit -qm node
+    PANE="$(tmux new-session -P -F '#{pane_id}' -d -s manual -x 120 -y 34 "zsh '$DEV' board; exec sleep 120")"
+    wait_text 'feature one'
+    tmux send-keys -t "$PANE" / f e a t Enter o
+    wait_text 'PROJECT SETUP'
+    tmux send-keys -t "$PANE" m
+    wait_text 'Manual checks selected'
+    tmux send-keys -t "$PANE" y
+    wait_text 'Profile saved'
+    tmux send-keys -t "$PANE" q
+    python3 -c 'import json,sys
+p=json.load(open(sys.argv[1]))
+assert p["checks"]=={"test":["npm","test"]} and p["automation"] is None' "$profile"
+    [ ! -e "$FEAT/ran" ]
+}

@@ -789,6 +789,17 @@ sys.exit(proc.wait())
     [[ "$output" == *"dev reload"* ]]
 }
 
+@test "dev help and factory help explain one-time project setup" {
+    run_dev help
+    [[ "$output" == *"dev factory onboard"*"--preview"* ]]
+    run_dev factory --help
+    [[ "$output" == *"dev factory onboard"* ]]
+    run_dev factory onboard --help
+    [[ "$output" == *"linked worktrees"* && "$output" == *"--manual"* ]]
+    run_dev tmux
+    [[ "$output" == *"Prefix F"*"Factory board"*"o for setup"* ]]
+}
+
 @test "dev help lists every dev agent command" {
     local usage cmd
     usage="$(sed -n 's/.*Usage: dev agent \([a-z|]*\) \.\.\..*/\1/p' "$PROJECT_ROOT/dev.zsh" | head -1)"

@@ -55,9 +55,11 @@ isolate_tmux() {
     #
     # A server with no sessions exits immediately, so start-server is not enough
     # to make display-message answer — the probe has to be a real session.
-    local sock real
+    local sock real probe_pid
     tmux -f /dev/null new-session -d -s _isolation_probe 2>/dev/null
-    sock="$(tmux display-message -p '#{socket_path}' 2>/dev/null)"
+    sock="$(tmux display-message -p '#{pid}:#{socket_path}' 2>/dev/null)"
+    probe_pid="${sock%%:*}"
+    sock="${sock#*:}"
     # macOS symlinks /var -> /private/var, so TMUX_TMPDIR reports /var/... while
     # tmux reports /private/var/... — both sides must be resolved before
     # comparing, or this never matches and refuses every run.
@@ -74,6 +76,16 @@ isolate_tmux() {
         echo "REFUSING TO RUN: tmux resolves to '$sock', not under '$real'" >&2
         return 1
     fi
+
+    # A new client connecting during shutdown gets "server exited unexpectedly".
+    # Wait for the probe process. tmux can leave the socket file after exit.
+    local attempt
+    for attempt in {1..100}; do
+        kill -0 "$probe_pid" 2>/dev/null || return 0
+        sleep 0.02
+    done
+    echo "Isolation probe server did not exit" >&2
+    return 1
 }
 
 # Start a server on the isolated socket, for tests that need one to exist.

@@ -8,7 +8,7 @@
 # Repository: https://github.com/jeryldev/dev-session-manager
 
 # Version
-DEV_VERSION="3.13.0"
+DEV_VERSION="3.14.0"
 
 # This file, sourced or executed: key bindings run it again from tmux. Made
 # absolute but not resolved: Homebrew's bin/dev is a symlink into a versioned
@@ -1786,11 +1786,12 @@ _dev_factory() {
         return 1
     fi
     local -x DEV_FACTORY_CREATE_HOOK="" DEV_FACTORY_SCRIPT="$DEV_SCRIPT"
-    [[ "$1" == doctor ]] && DEV_FACTORY_CREATE_HOOK="$(_dev_cfg worktree_create_cmd)"
+    [[ "$1" == (doctor|onboard|run) ]] && DEV_FACTORY_CREATE_HOOK="$(_dev_cfg worktree_create_cmd)"
     # Read once. Older macOS Python reopens /dev/fd/3 after probing it,
     # which can start execution partway through the script.
     command python3 -I -c 'import os; exec(compile(os.fdopen(3, "rb").read(), "dev factory", "exec"))' "$@" 3<<'DEV_FACTORY_PY'
-"""Portable task briefs, verification history and practice for a Git worktree."""
+"""Manage tasks, checks and reviews across Git worktrees.
+Start with dev factory onboard --preview to inspect a project's setup."""
 import argparse
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 import hashlib
@@ -1805,6 +1806,7 @@ import tempfile
 import time
 
 CLI = ["zsh", os.environ.pop("DEV_FACTORY_SCRIPT")]
+CREATE_HOOK = os.environ.pop("DEV_FACTORY_CREATE_HOOK", "")
 PLAYBOOKS = {
     "general": "",
     "bug": "Identify a minimal reproducer. Confirm the failure mechanism, identify sibling paths, and show the regression test fails without the fix.",
@@ -1823,18 +1825,28 @@ MODES = {
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="dev factory", description=__doc__, allow_abbrev=False)
+    p = argparse.ArgumentParser(prog="dev factory", description=__doc__, allow_abbrev=False,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="action", required=True)
 
     def command(name, help_text):
         return sub.add_parser(name, help=help_text, allow_abbrev=False)
 
     panel = command("board", "browse running grids, inspect work and dispatch briefs")
+    panel.description = "Open the factory board. Press o for setup, n for a task, x to run or resume, and ? for all keys."
     panel.add_argument("--attention", action="store_true")
     form = panel.add_mutually_exclusive_group()
     form.add_argument("--json", action="store_true")
     form.add_argument("--once", action="store_true")
     doctor = command("doctor", "inspect project guidance and integration warnings")
+    setup = command("onboard", "detect local tools and project checks, then review a one-time profile")
+    setup.description = ("Review detected tools and checks. Approval saves one profile for this clone "
+                         "and its linked worktrees. It never starts a job or replaces an existing profile.")
+    setup.add_argument("--manual", action="store_true", help="suggest checks without enabling agent execution")
+    decision = setup.add_mutually_exclusive_group()
+    decision.add_argument("--json", action="store_true", help="print a proposal without prompting")
+    decision.add_argument("--preview", action="store_true", help="show the proposed settings without prompting")
+    decision.add_argument("--approve", metavar="ID", help="save the exact proposal from a previous preview")
     gate = command("gate", "ask the configured project merge guard for a PR dry run")
     gate.add_argument("pr", type=int)
     doctor.add_argument("--claude", action="store_true", help="also inspect local Claude workflow references")
@@ -1924,15 +1936,26 @@ def capabilities(root, common):
         return any(has(f"{folder}/skills/{name}/SKILL.md") for folder in (".agents", ".claude"))
 
     grid = has("bin/agent-grid") or skill("grid-controller")
-    return dict(owner="agent-grid" if grid else "local", harness=skill("harness-task"),
-                rcl=skill("rcl-converge"))
+    return dict(owner="agent-grid" if grid else "local",
+                harness=skill("harness-task") or has("docs/rules/harness_workflow.md"),
+                rcl=skill("rcl-converge"),
+                learning_marker=any((base / ".claude/learning-mode").exists() for base in roots))
+
+
+def provisioning_warning():
+    if "provision" in CREATE_HOOK and re.search(r"\|\|\s*true\b", CREATE_HOOK):
+        return "The worktree create hook may mask a provisioning failure with || true."
+
+
+def profile_path(common):
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return config / "dev-session-manager/factory" / (digest(str(common)) + ".json")
 
 
 def project(args, root, common, linked):
     tools = capabilities(root, common)
     grid = tools["owner"] == "agent-grid"
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    profile = config / "dev-session-manager/factory" / (digest(str(common)) + ".json")
+    profile = profile_path(common)
     defaults = {"workflow": [], "checks": {}, "linked_only": grid, "requires": [], "mode": "build",
                 "guarded_merge": False, "automation": None}
     if args.action == "profile" and args.init:
@@ -1994,16 +2017,16 @@ def project(args, root, common, linked):
                 guidance.append(name)
                 seen.add(key)
     settings.update(tools)
+    settings["configured"] = profile.exists()
     if args.action != "doctor":
         return settings, guidance, missing
 
-    marker = (root / ".claude/learning-mode").is_file()
+    marker = settings["learning_marker"]
     warnings = ["Missing required file " + name for name in missing]
     if settings["linked_only"] and not linked:
         warnings.append("Builds need a linked worktree. Check its provisioning before use.")
-    hook = os.environ.get("DEV_FACTORY_CREATE_HOOK", "")
-    if grid and "provision" in hook and re.search(r"\|\|\s*true\b", hook):
-        warnings.append("The worktree create hook may mask a provisioning failure with || true.")
+    if grid and (warning := provisioning_warning()):
+        warnings.append(warning)
     if marker:
         warnings.append("Learning marker present. Confirm whether you want coach or teach mode.")
     if args.claude:
@@ -2017,14 +2040,14 @@ def project(args, root, common, linked):
         if grid and stop.is_file() and re.search(r"(^|\$\()mix compile\b", stop.read_text(), re.M):
             warnings.append("Claude Stop hook invokes mix compile directly. Check agent-grid heavy routing.")
     report = dict(root=str(root), profile=str(profile), linked=linked, linked_only=settings["linked_only"],
-                  guidance=guidance, missing=missing, learning_marker=marker, checks=list(checks), warnings=warnings,
+                  guidance=guidance, missing=missing, configured=settings["configured"], checks=list(checks), warnings=warnings,
                   mode=settings["mode"], guarded_merge=settings["guarded_merge"],
                   automation_jobs=auto["jobs"] if auto else 0, **tools)
     if args.json:
         print(json.dumps(report))
     else:
         print(root, "(linked)" if linked else "(primary)")
-        print("Profile ", profile if profile.exists() else "defaults (factory profile --init to customize)")
+        print("Profile ", profile if profile.exists() else "defaults (dev factory onboard to review setup)")
         print("Guidance", ", ".join(guidance) or "none found")
         print("Workflow", tools["owner"], "·", settings["mode"],
               "· detected skills:", ", ".join(k for k in ("harness", "rcl") if tools[k]) or "none")
@@ -2036,6 +2059,211 @@ def project(args, root, common, linked):
         print("Automation", str(auto["jobs"]) + " configured slot(s)" if auto else "off")
         for warning in warnings:
             print("!", warning)
+
+
+def project_signals(root, grid=False):
+    """Read bounded, tracked inputs only. Never evaluate a project command to discover it."""
+    names = ("mix.exs", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock",
+             "bun.lockb", "go.mod", "Cargo.toml", "Package.swift", "pyproject.toml", "pytest.ini",
+             "uv.lock", "Makefile", "bin/test", "bin/agent-grid", "bin/agent-grid-worktree",
+             "bin/guarded-merge", "AGENTS.md", ":(glob)tests/*.bats", ":(glob)tests/test_*.py")
+    paths = git("ls-files", "-z", "--", *names, cwd=root).split("\0")
+    files = {}
+    for name in filter(None, paths):
+        path = root / name
+        if name == "AGENTS.md" and not grid:
+            continue
+        if not path.is_file() or path.resolve() != path:
+            continue
+        if name.startswith("tests/"):
+            files["tests/*.bats" if name.endswith(".bats") else "tests/test_*.py"] = ""
+        elif name in ("package.json", "Makefile", "bin/test", "bin/agent-grid", "bin/agent-grid-worktree",
+                      "bin/guarded-merge", "AGENTS.md", "pyproject.toml", "mix.exs"):
+            with path.open("rb") as f:
+                files[name] = f.read(262144).decode("utf-8", "replace")
+        else:
+            files[name] = ""
+    return files
+
+
+def local_tests(files, learning):
+    """Select one existing test entry point, leaving ambiguous workspaces manual."""
+    candidates = []
+    for name, stack, cmd in (
+            ("mix.exs", "Elixir", ["mix", "test"] + (["--stale"] if learning else [])),
+            ("go.mod", "Go", ["go", "test", "./..."]),
+            ("Cargo.toml", "Rust", ["cargo", "test"]),
+            ("Package.swift", "Swift", ["swift", "test"]),
+            ("tests/*.bats", "Bats", ["bats", "tests/"])):
+        if name in files:
+            candidates.append((stack, cmd, [] if name.startswith("tests/") else [name]))
+    if "pytest.ini" in files or "tests/test_*.py" in files or "[tool.pytest" in files.get("pyproject.toml", ""):
+        uv = "uv.lock" in files
+        candidates.append(("Python", ["uv", "run", "pytest"] if uv else ["pytest"],
+                           [name for name in ("pyproject.toml", "pytest.ini", "uv.lock") if name in files]))
+    if "package.json" in files:
+        try:
+            package = json.loads(files["package.json"])
+        except (ValueError, RecursionError):
+            package = {}
+        scripts = package.get("scripts") if isinstance(package, dict) else None
+        test = scripts.get("test") if isinstance(scripts, dict) else None
+        locks = {"package-lock.json": "npm", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn",
+                 "bun.lock": "bun", "bun.lockb": "bun"}
+        found = [name for name in locks if name in files]
+        managers = {locks[name] for name in found}
+        if isinstance(package, dict) and "packageManager" in package:
+            managers.add(str(package["packageManager"]).split("@")[0])
+        manager = next(iter(managers), "npm")
+        script = test.strip().lower() if isinstance(test, str) else ""
+        command = []
+        if (len(managers) <= 1 and manager in locks.values() and script not in ("", "true", "exit 0", "exit 1")
+                and "no test specified" not in script):
+            command = ["bun", "run", "test"] if manager == "bun" else [manager, "test"]
+        candidates.append(("Node", command, ["package.json", *found]))
+    stack = " + ".join(c[0] for c in candidates)
+    if "bin/test" in files:
+        return stack or "Project script", ["bin/test"], ["bin/test"]
+    if re.search(r"^test[ \t]*:(?!=)", files.get("Makefile", ""), re.M):
+        return stack or "Make", ["make", "test"], ["Makefile"]
+    return candidates[0] if len(candidates) == 1 else (stack or "Unknown", [], [])
+
+
+def onboarding_plan(root, common, manual):
+    import shutil
+    profile = profile_path(common)
+    if profile.exists() or profile.is_symlink():
+        return dict(state="configured", profile=str(profile))
+    # Re-read the clone, policies and manifest even for an interactive confirmation.
+    if (root / git("rev-parse", "--git-common-dir", cwd=root)).resolve() != common:
+        raise ValueError("Checkout changed. Preview the project again.")
+    linked = (root / git("rev-parse", "--git-dir", cwd=root)).resolve() != common
+    settings, guidance, _ = project(argparse.Namespace(action="onboard"), root, common, linked)
+    tools = {name: shutil.which(name) for name in ("codex", "claude", "kimi", "agy")}
+    grid = settings["owner"] == "agent-grid"
+    learning = settings["learning_marker"]
+    primary = common.parent if common.name == ".git" else root
+    # The primary owns the controller and PR guard even on older linked branches.
+    policy = project_signals(primary if grid else root, grid)
+    stack, cmd, required = local_tests(policy, learning)
+    checks, reasons, automation, guard = {}, [], None, False
+    if grid:
+        reasons.append("Agent Grid owns assignments and reviews. Use a provisioned linked worktree.")
+        if warning := provisioning_warning():
+            reasons.append(warning)
+        required = []
+        if "bin/agent-grid" in policy:
+            required.append("bin/agent-grid")
+            marker = "config/test.agent-grid.local.exs"
+            if marker in policy.get("bin/agent-grid-worktree", ""):
+                required.append(marker)
+            instructions = policy.get("AGENTS.md", "")
+            if "mix.exs" in policy and "bin/agent-grid heavy --" in instructions:
+                for name, alias in (("guards", "test.guard"), ("quality", "quality")):
+                    if re.search(r"\bmix " + re.escape(alias) + r"(?![\w.])", instructions):
+                        checks[name] = ["bin/agent-grid", "heavy", "--", "mix", alias]
+        guard = (common.name == ".git" and "--dry-run" in policy.get("bin/guarded-merge", "")
+                 and os.access(primary / "bin/guarded-merge", os.X_OK))
+    elif cmd:
+        checks["test"] = cmd
+    else:
+        required = []
+        reasons.append("No unambiguous test entry point. Configure checks manually.")
+    if settings["harness"]:
+        reasons.append("Harness owns tracked work. No duplicate local queue.")
+    if settings["rcl"]:
+        reasons.append("RCL owns PR review. No additional reviewer.")
+    if learning:
+        reasons.append("Learning marker detected. Teach mode keeps execution manual.")
+    missing = [name for name in required if not (root / name).is_file()]
+    if missing:
+        reasons.append("Missing in this worktree: " + ", ".join(missing))
+    if not (grid or settings["harness"] or settings["rcl"] or learning) and checks:
+        if manual:
+            reasons.append("Manual checks selected.")
+        elif not tools["codex"]:
+            reasons.append("Codex unavailable. Use interactive agents or configure trusted adapters.")
+        elif not shutil.which(cmd[0]):
+            reasons.append("Missing executable " + cmd[0] + ". Automation stays off.")
+        else:
+            automation = {"jobs": 2, "build": "codex", "review": "codex"}
+    proposal = dict(mode="teach" if learning else "build", workflow=[], checks=checks, requires=required,
+                    linked_only=grid, guarded_merge=guard, automation=automation)
+    plan = dict(state="proposed", root=str(root), profile=str(profile), stack=stack, guidance=guidance,
+                owner=settings["owner"], harness=settings["harness"], rcl=settings["rcl"],
+                tools=[name for name in tools if tools[name]], reasons=reasons, proposal=proposal)
+    identity = [plan, git("rev-parse", "HEAD", cwd=root), branch_name(root), manual, tools,
+                policy, [shutil.which(c[0]) for c in checks.values()]]
+    plan["approval"] = digest(json.dumps(identity, sort_keys=True))[:24]
+    return plan
+
+
+def setup_text(plan):
+    if plan["state"] == "configured":
+        return "Already configured. Profile unchanged. " + safe_line(plan["profile"])
+    s = plan["proposal"]
+    lines = [f"{plan['stack']} · {s['mode']} · {plan['root']}",
+             "Available tools  " + (", ".join(plan["tools"]) or "none"),
+             "Guidance  " + (", ".join(plan["guidance"]) or "none detected")]
+    lines.extend(plan["reasons"])
+    if s["requires"]:
+        lines.append("Requires  " + ", ".join(s["requires"]))
+    for name, cmd in s["checks"].items():
+        lines.append(f"Check {name}  " + " ".join(cmd))
+    if s["guarded_merge"]:
+        lines.append("On demand  bin/guarded-merge PR --dry-run (primary checkout)")
+    if s["automation"]:
+        lines.append(f"On run  Codex build → checks → fresh read-only Codex review · {s['automation']['jobs']} slots")
+    else:
+        lines.append("Automation off")
+    lines += ["Approve only trusted projects. Later runs can execute project code.",
+              "Save for this clone and its worktrees. No checks or agents start now."]
+    return safe_lines(lines)
+
+
+def save_setup(root, common, manual, approval):
+    plan = onboarding_plan(root, common, manual)
+    if plan["state"] == "configured":
+        raise ValueError("Profile already exists. Nothing overwritten.")
+    if plan["approval"] != approval:
+        raise ValueError("Setup changed or approval does not match. Preview again with dev factory onboard.")
+    path = profile_path(common)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Publish a complete private file only if no other setup won the race.
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent) as tmp:
+        print(json.dumps(plan["proposal"], indent=2), file=tmp)
+        tmp.flush()
+        os.link(tmp.name, path)
+    print("Profile saved. No work started.", safe_line(path))
+
+
+def onboard(args, root, common):
+    manual = getattr(args, "manual", False)
+    if getattr(args, "approve", None) is not None:
+        return save_setup(root, common, manual, args.approve)
+    plan = onboarding_plan(root, common, manual)
+    if getattr(args, "json", False):
+        print(json.dumps(plan))
+        return
+    print(setup_text(plan))
+    if plan["state"] == "configured":
+        return
+    preview = getattr(args, "preview", False) or getattr(args, "dry_run", False)
+    if not preview and sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            answer = input("Save this profile? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer in ("y", "yes"):
+            save_setup(root, common, manual, plan["approval"])
+        else:
+            print("Cancelled. Nothing saved.")
+    else:
+        flag = " --manual" if manual else ""
+        print(f"To save: dev factory onboard{flag} --approve {plan['approval']}")
+    if args.action == "run" and not preview:
+        print("No run started. Use dev factory run after setup.")
+        return 1
 
 
 def database(directory, read_only=False):
@@ -2442,7 +2670,7 @@ def require_local_build(args, root, common):
     linked = Path(local).resolve() != common
     settings, guidance, missing = project(args, root, common, linked)
     if (settings["owner"] != "local" or settings["harness"] or settings["rcl"]
-            or settings["mode"] != "build" or (root / ".claude/learning-mode").exists()):
+            or settings["mode"] != "build" or settings["learning_marker"]):
         raise ValueError("Local automation disabled for managed workflows and learning or review modes.")
     if not settings["automation"]:
         raise ValueError("Configure automation and named checks in dev factory profile first.")
@@ -2768,6 +2996,7 @@ def board_task(args, row):
     settings, _, missing = project(args, root, common.resolve(), common != local)
     row.update(owner=settings["owner"], harness=settings["harness"], rcl=settings["rcl"],
                guarded_merge=settings["guarded_merge"],
+               setup_needed=not settings["configured"],
                default_mode=settings["mode"])
     row["configured"] = settings["checks"]
     if settings["automation"]:
@@ -2970,6 +3199,8 @@ def board_ui(screen, args):
 
     def summary(r):
         text = [r["goal"] or "No active task", ""]
+        if r.get("setup_needed"):
+            text.append("o review project setup · one-time approval")
         if r.get("owner") == "agent-grid":
             text += ["Agent Grid owns dispatch · Enter to visit"]
         if r.get("guarded_merge"):
@@ -3017,15 +3248,17 @@ def board_ui(screen, args):
                   if width >= 75 else f"{tab_count}   {working} active   ! {alerts}")
         put(0, 19, counts, bold)
         put(1, 1, "─" * (width-2), muted)
-        if view == "Recent":
+        if view in ("Recent", "Setup"):
             lines = [part for line in detail.splitlines()
                      for part in textwrap.wrap(safe_line(line), width-4, drop_whitespace=False)]
             capacity = height - 6
             offset = min(scroll, max(0, len(lines)-capacity))
-            put(2, 1, "RECENT TASKS   ·   last recorded checks", blue)
+            put(2, 1, "PROJECT SETUP   ·   " + rows[index]["branch"] if view == "Setup" else
+                "RECENT TASKS   ·   last recorded checks", blue)
             for i, line in enumerate(lines[offset:offset+capacity]):
                 put(3+i, 1, line)
-            put(height-1, 1, "J/K scroll   Esc return   q quit", blue)
+            actions = "y save   m manual   Esc cancel   J/K scroll" if view == "Setup" else "J/K scroll   Esc return   q quit"
+            put(height-1, 1, actions, blue)
             screen.refresh()
             return offset, capacity
         heading = "ATTENTION" if attention else "WORKSPACES"
@@ -3183,6 +3416,13 @@ def board_ui(screen, args):
             return "Workspace or checks changed. Try again."
         return foreground(row, ["check", choice], choice)
 
+    def setup_preview(row, manual):
+        output = board_command(row, "factory", "onboard", "--json", *(["--manual"] if manual else []))
+        try:
+            return json.loads(output)
+        except ValueError:
+            raise ValueError(output or "Cannot read project setup.")
+
     def automate(row):
         if not row.get("adapters") or row.get("mode") != "build":
             return "Configure automation in the local profile and begin a build task first."
@@ -3218,6 +3458,7 @@ def board_ui(screen, args):
             return None
 
     all_rows, selected_id, query = [], None, ""
+    setup_plan, manual = None, False
     view, detail, scroll = "Summary", "", 0
     attention, notice, next_read = args.attention, "", 0
     pool = ThreadPoolExecutor(max_workers=1)
@@ -3260,6 +3501,12 @@ def board_ui(screen, args):
                 if key in ("R", "\x1b"):
                     view, scroll = "Summary", 0
                 continue
+            if view == "Setup":
+                if key in ("\x1b", "n"):
+                    view, scroll = "Summary", 0
+                    continue
+                if key not in ("y", "m") or not isinstance(position, tuple):
+                    continue
             if key == "R":
                 detail = recent_text(recent_tasks())
                 view, scroll = "Recent", 0
@@ -3297,6 +3544,7 @@ n                One goal, then s send or l local only
 N                Detailed task with playbook and risk
 s                Send its brief to an agent
 r                Request read-only review
+o                Review project setup and save once for all worktrees
 x                Confirm a local build, checks and fresh review, or resume
 h                Record a handoff
 v                Run a configured check
@@ -3361,11 +3609,25 @@ q                Quit"""
                         notice = dispatch(row, key == "r")
                     elif key == "v":
                         notice = verify(row)
+                    elif key == "y" and view == "Setup":
+                        if not find_current(row):
+                            notice = "Workspace changed. Preview setup again."
+                        else:
+                            notice = board_command(row, "factory", "onboard", "--approve",
+                                                   setup_plan["approval"], *(["--manual"] if manual else []))
+                    elif key == "o" or (key == "x" and row.get("setup_needed")) or (key == "m" and view == "Setup"):
+                        manual = key == "m"
+                        setup_plan = setup_preview(row, manual)
+                        if setup_plan["state"] == "configured":
+                            notice = setup_text(setup_plan)
+                        else:
+                            view, detail, scroll = "Setup", setup_text(setup_plan), 0
+                            continue
                     elif key == "x":
                         notice = automate(row)
                     elif key != " ":
                         continue
-                    if key in ("n", "N", "+", "t", "s", "r", "h", "v", "x", " "):
+                    if key in ("n", "N", "+", "t", "s", "r", "h", "v", "x", "o", "y", "m", " "):
                         # Never display a success message with the old selection
                         # or let a poll started before the action undo this refresh.
                         if pending:
@@ -3406,6 +3668,8 @@ def main():
     common = Path(git("rev-parse", "--git-common-dir")).resolve()
     linked = Path(git("rev-parse", "--git-dir")).resolve() != common
     original_mask = os.umask(0o077)
+    if action == "onboard" or (action == "run" and not profile_path(common).exists()):
+        return onboard(args, root, common)
     context = project(args, root, common, linked)
     if context is None:
         return
@@ -3593,7 +3857,8 @@ dev() {
             echo -e "  ${BLUE}dev config list${NC}    Settings, and where each comes from"
             echo -e "  ${BLUE}dev config set <k> <v>${NC}  Change a setting (also: get <k>, unset <k>, path)"
             echo -e "  ${BLUE}dev board${NC}          All open grids, task diffs and checks (--attention --once --json)"
-            echo -e "  ${BLUE}dev factory${NC}        Queue, run, resume, briefs, checks and practice (factory --help)"
+            echo -e "  ${BLUE}dev factory onboard${NC} Review one-time project setup (--preview or --manual)"
+            echo -e "  ${BLUE}dev factory --help${NC}  Queue tasks, run checks, resume work and review results"
             echo -e "  ${BLUE}dev agent status${NC}   Each tab's agent (working, idle, waiting, dead) and conversation (--json)"
             echo -e "                     --lanes shows tool, HEAD and tracking counts; --attention filters actionable tabs"
             echo -e "  ${BLUE}dev agent start <t>${NC} Start tab t's agent (--cmd <tool>, --factory [--review] [--resend], -- <flags>)"
@@ -3990,6 +4255,7 @@ dev() {
             echo -e "  ${BLUE}Prefix W${NC}          Close this tab, keep its worktree"
             echo -e "  ${BLUE}Prefix S${NC}          The grid's coordinator agent"
             echo -e "  ${BLUE}Prefix O${NC}          Dashboard: the grid as a tree of its agents"
+            echo -e "  ${BLUE}Prefix F${NC}          Factory board (o for setup, n for a task, x to run or resume)"
             echo ""
             echo -e "${GREEN}Quick reference:${NC}"
             echo -e "  ${BLUE}Detach${NC} = Prefix d (session stays alive, can reattach)"
