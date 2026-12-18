@@ -204,3 +204,14 @@ LEGACY_A='SESSION="ai-#{session_name}-#{window_index}-#{window_name}-claude"; tm
     [[ "$(prefix_key A)" == *"display-message mine"* ]]
     [[ "$output" == *"prefix A"*"display-message mine"* ]]
 }
+
+@test "the factory shortcut respects an existing F and can move to another key" {
+    tmux bind-key F display-message mine
+    load_dev
+    [[ "$(prefix_key F)" == *"display-message mine"* ]]
+    [[ "$output" == *"prefix F"* ]]
+    export DEV_KEY_FACTORY=V
+    load_dev
+    [[ "$(prefix_key V)" == *"__board "* ]]
+    [[ "$(prefix_key F)" == *"display-message mine"* ]]
+}

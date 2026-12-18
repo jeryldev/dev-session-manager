@@ -159,22 +159,41 @@ for line in sys.stdin.buffer.read().decode("utf-8").splitlines():
     [ "$status" -eq 1 ]
 }
 
-# A git that takes a second for every call, so reading the grid is slow
+# A git that takes two seconds for every call, so reading the grid is slow
 # enough to tell apart from drawing it.
 slow_git() {
     local real; real="$(command -v git)"
     mkdir -p "$BATS_TEST_TMPDIR/slow-bin"
-    printf '#!/bin/sh\nsleep 1\nexec %s "$@"\n' "$real" > "$BATS_TEST_TMPDIR/slow-bin/git"
+    printf '#!/bin/sh\nsleep 2\nexec %s "$@"\n' "$real" > "$BATS_TEST_TMPDIR/slow-bin/git"
     chmod +x "$BATS_TEST_TMPDIR/slow-bin/git"
     echo "$BATS_TEST_TMPDIR/slow-bin:$PATH"
 }
 
 @test "the tabs are read at the same time, not one after another" {
-    local path; path="$(slow_git)"
-    local start=$SECONDS
-    run env PATH="$path" zsh -c 'source "$1" 2>/dev/null; grid_session=dev-myrepo-grid; _dev_agent_rows' _ "$DEV_ZSH" </dev/null
-    # Three tabs, two git calls each: six seconds in turn, two at once.
-    (( SECONDS - start < 4 ))
+    # Hold each status until all three have started. A sequential reader
+    # cannot clear this barrier, even on a fast machine.
+    export REAL_GIT="$(command -v git)"
+    cat > "$BATS_TEST_TMPDIR/stub-bin/git" <<'SH'
+#!/bin/sh
+if [ "$1" = -C ] && [ "$3" = status ]; then
+    dir="$BATS_TEST_TMPDIR"
+    : > "$dir/${2##*/}.started"
+    i=0
+    until [ -e "$dir/myrepo.started" ] && [ -e "$dir/myrepo-feat.started" ] && [ -e "$dir/myrepo-fix.started" ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 100 ]; then : > "$dir/timed-out"; exit 1; fi
+        sleep .1
+    done
+fi
+exec "$REAL_GIT" "$@"
+SH
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/git"
+    run zsh -c 'source "$1" 2>/dev/null; grid_session=dev-myrepo-grid; _dev_agent_rows' _ "$DEV_ZSH" </dev/null
+    [ "$status" -eq 0 ]
+    [ ! -e "$BATS_TEST_TMPDIR/timed-out" ]
+    [ -e "$BATS_TEST_TMPDIR/myrepo.started" ]
+    [ -e "$BATS_TEST_TMPDIR/myrepo-feat.started" ]
+    [ -e "$BATS_TEST_TMPDIR/myrepo-fix.started" ]
     [ "$(printf '%s\n' "$output" | cut -d$'\x1f' -f1 | tr '\n' ' ')" = "1 2 3 " ]
 }
 

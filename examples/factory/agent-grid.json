@@ -1,0 +1,11 @@
+{
+  "guarded_merge": true,
+  "linked_only": true,
+  "requires": ["bin/agent-grid", "config/test.agent-grid.local.exs"],
+  "workflow": [],
+  "checks": {
+    "compile": ["bin/agent-grid", "heavy", "--", "env", "MIX_ENV=test", "mix", "compile", "--warnings-as-errors"],
+    "guards": ["bin/agent-grid", "heavy", "--", "mix", "test.guard"],
+    "quality": ["bin/agent-grid", "heavy", "--", "mix", "quality"]
+  }
+}

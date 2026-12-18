@@ -1,0 +1,12 @@
+{
+  "requires": ["dev.zsh", "tests/test_helper.bash"],
+  "checks": {
+    "syntax": ["zsh", "-n", "dev.zsh"],
+    "factory": ["bats", "tests/factory.bats"]
+  },
+  "automation": {
+    "jobs": 2,
+    "build": "codex",
+    "review": "codex"
+  }
+}

@@ -1377,6 +1377,8 @@ answer_remove() {
     for i in $(seq 1 150); do grep -aq 'Type y to remove' "$log" 2>/dev/null && break; sleep 0.2; done
     grep -aq 'myrepo-feat' "$log"
     grep -aq 'branch feat is kept' "$log"
+    # An editor or an agent can write a file while the prompt is open.
+    if [[ -n "${2:-}" ]]; then touch "$2"; fi
     printf '%s\r' "$answer" > "$keys"
     for i in $(seq 1 150); do kill -0 "$client" 2>/dev/null || break; sleep 0.2; done
     kill "$client" 2>/dev/null || true
@@ -1542,4 +1544,15 @@ tab_popup() {
     close_cmd "$repo"
     [ "$status" -ne 0 ]
     [[ "$output" == *"Usage: dev grid close"* ]]
+}
+
+@test "remove rechecks uncommitted work before a confirmed cleanup hook" {
+    REPO="$(make_repo)"
+    git -C "$REPO" worktree add -q -b feat "$CODE/myrepo-feat"
+    run_grid "$REPO"
+    export DEV_WORKTREE_REMOVE_CMD="touch '$BATS_TEST_TMPDIR/called'"
+    answer_remove y "$CODE/myrepo-feat/draft"
+    [ ! -e "$BATS_TEST_TMPDIR/called" ]
+    grep -aq 'uncommitted' "$BATS_TEST_TMPDIR/rm.log"
+    [ -e "$CODE/myrepo-feat/draft" ]
 }

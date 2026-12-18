@@ -24,6 +24,20 @@ grid_with_feat() {
     REPO="$repo"
 }
 
+# The new process may not have changed directory yet when respawn returns.
+# Use an explicit cd and verify the actual working directory before pressing a key.
+respawn_in() {
+    local pane="$1" dir="$2" expected i
+    expected="$(cd "$dir" && pwd -P)"
+    tmux respawn-pane -k -t "$pane" sh -c 'cd "$1" && exec sleep 300' _ "$dir"
+    for i in {1..50}; do
+        [ "$(tmux display-message -p -t "$pane" '#{pane_current_path}')" = "$expected" ] && return 0
+        sleep 0.1
+    done
+    echo "Pane $pane did not reach $expected" >&2
+    return 1
+}
+
 tab_option() { tmux show-options -w -t "=dev-myrepo-grid:$1" -v "$2"; }
 
 pane_of() { tmux display-message -p -t "$1" '#{pane_id}'; }
@@ -99,7 +113,7 @@ agent_command() {
     # The pane's shell restarted in / stands in for a cd: on tmux 3.7b the
     # first send-keys after a popup press fails with "no current client".
     local pane; pane="$(pane_of '=dev-myrepo-grid:2')"
-    tmux respawn-pane -k -t "$pane" -c /
+    respawn_in "$pane" /
     [ "$(tmux display-message -p -t "$pane" '#{pane_current_path}')" = "/" ]
     press '=dev-myrepo-grid:2' j
     [ "$(tmux list-sessions -F '#{session_name}' | grep -c '^term-')" -eq 1 ]
@@ -443,7 +457,7 @@ run_launch() {
     # that project's lazygit from then on.
     grid_with_feat
     local pane; pane="$(pane_of '=dev-myrepo-grid:2')"
-    tmux respawn-pane -k -t "$pane" -c /
+    respawn_in "$pane" /
     press '=dev-myrepo-grid:2' j
     local popup; popup="$(tmux list-sessions -F '#{session_name}' | grep '^term-')"
     local i; for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -456,7 +470,7 @@ run_launch() {
 @test "outside a grid a popup still starts where the shell is" {
     start_isolated_server dev-plain
     zsh -c 'source "$1"' _ "$DEV_ZSH" </dev/null
-    tmux respawn-pane -k -t "$(pane_of '=dev-plain:')" -c /tmp
+    respawn_in "$(pane_of '=dev-plain:')" /tmp
     press '=dev-plain:' j
     local popup; popup="$(tmux list-sessions -F '#{session_name}' | grep '^term-')"
     local i real; real="$(cd /tmp && pwd -P)"

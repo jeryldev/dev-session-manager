@@ -8,7 +8,7 @@
 # Repository: https://github.com/jeryldev/dev-session-manager
 
 # Version
-DEV_VERSION="3.12.0"
+DEV_VERSION="3.13.0"
 
 # This file, sourced or executed: key bindings run it again from tmux. Made
 # absolute but not resolved: Homebrew's bin/dev is a symlink into a versioned
@@ -20,7 +20,7 @@ DEV_SESSION_PREFIX="dev-"
 
 # Names `dev <name>` cannot use, because they are commands. `dev help` prints
 # this list, and a test runs each one to prove it really is a command.
-DEV_RESERVED_NAMES=(a agent attach clean config grid h help k kill list ls reload t tmux v version)
+DEV_RESERVED_NAMES=(a agent attach board clean config factory grid h help k kill list ls reload t tmux v version)
 
 # Settings resolve env > config file > default, at the moment they are used:
 # the same file then configures a sourced and an executed (Homebrew) install,
@@ -48,6 +48,7 @@ typeset -gA _DEV_CFG_ENV=(
     key_new DEV_KEY_NEW
     key_coordinator DEV_KEY_COORDINATOR
     key_overview DEV_KEY_OVERVIEW
+    key_factory DEV_KEY_FACTORY
     key_remove DEV_KEY_REMOVE
     key_close DEV_KEY_CLOSE
 )
@@ -63,6 +64,7 @@ typeset -gA _DEV_CFG_DEFAULT=(
     key_new N
     key_coordinator S
     key_overview O
+    key_factory F
     key_remove X
     key_close W
 )
@@ -384,24 +386,38 @@ _dev_tmux_literal() {
 # directory or a git that fails says so: "clean" would make a broken
 # workspace look safe to remove.
 _dev_workspace_git() {
-    local workspace="$1" porcelain
-    # Read every few seconds by the dashboard and watch, beside agents that
-    # commit in the same worktree: a status that refreshes the index takes
-    # index.lock, and their commit then fails on it.
+    local workspace="$1" porcelain line oid="" tracking="" plus="" minus=""
+    # Background dashboard refreshes must not take index.lock during a commit.
     local -x GIT_OPTIONAL_LOCKS=0
     if [[ ! -d "$workspace" ]]; then
         branch="-" changes="missing"
         return 1
     fi
-    if ! porcelain="$(git -C "$workspace" status --porcelain 2>/dev/null)"; then
+    # One snapshot of the branch, its tracking ref and the working tree.
+    # A user's status.showUntrackedFiles=no must not hide files from remove.
+    if ! porcelain="$(git -C "$workspace" status --porcelain=v2 --branch --ahead-behind --untracked-files=normal 2>/dev/null)"; then
         branch="-" changes="git error"
         return 1
     fi
-    branch="$(git -C "$workspace" branch --show-current 2>/dev/null)"
-    [[ -n "$branch" ]] || branch="(detached $(git -C "$workspace" rev-parse --short HEAD 2>/dev/null))"
-    # An array: ${#${(f)x}} of a single line is its length in characters.
-    local -a lines=(${(f)porcelain})
-    changes=${#lines}
+    changes=0
+    branch="-"
+    for line in "${(@f)porcelain}"; do
+        case "$line" in
+            '# branch.oid '*) oid="${line#*oid }"; [[ "$oid" == '(initial)' ]] && oid="" ;;
+            '# branch.head '*) branch="${line#*head }" ;;
+            '# branch.upstream '*) tracking="${line#*upstream }" ;;
+            '# branch.ab '*)
+                if [[ "$line" =~ '^# branch\.ab \+([0-9]+) -([0-9]+)$' ]]; then
+                    plus="$match[1]" minus="$match[2]"
+                fi ;;
+            '# '*) ;;  # Git may add more headers.
+            *) (( ++changes )) ;;
+        esac
+    done
+    if [[ "$branch" == "(detached)" ]]; then
+        branch="(detached $(git -C "$workspace" rev-parse --short HEAD 2>/dev/null))"
+    fi
+    [[ "$2" == --lane ]] && git_fields=("$oid" "$tracking" "$plus" "$minus")
     return 0
 }
 
@@ -980,6 +996,7 @@ _dev_window_table() {
     local window_id index name us=$'\x1f'
     tmux list-windows -t "=${1}:" -F '#{window_id}|#{window_index}|#{window_name}' 2>/dev/null |
         while IFS='|' read -r window_id index name; do
+            [[ -n "${2:-}" && "$window_id" != "$2" ]] && continue
             print -r -- "${window_id}${us}${index}${us}$(_dev_text_get -w -t "$window_id" @dev_workspace)${us}$(tmux show-options -w -t "$window_id" -qv @dev_ws_id)${us}$(tmux show-options -w -t "$window_id" -qv @dev_agent_started)${us}$(_dev_window_label "$window_id" "$name")"
         done
 }
@@ -1253,8 +1270,13 @@ _dev_grid_drift() {
 }
 
 _dev_grid_sync() {
-    local dry_run=0 repo grid_session
-    [[ "$1" == "--dry-run" ]] && dry_run=1
+    local dry_run=0 repo grid_session opt
+    for opt in "$@"; do
+        case "$opt" in
+            --dry-run) dry_run=1 ;;
+            *) echo -e "${RED}Error: unknown option $opt${NC}" >&2; return 1 ;;
+        esac
+    done
     _dev_grid_locate || return 1
     local -a added removed free=(${(f)"$(_dev_grid_free_indexes "$grid_session")"})
     local -A labels_of
@@ -1285,8 +1307,14 @@ _dev_grid_sync() {
 }
 
 _dev_grid_prune() {
-    local dry_run=0 repo grid_session us=$'\x1f'
-    [[ "$1" == "--dry-run" ]] && dry_run=1
+    local dry_run=0 force=0 repo grid_session us=$'\x1f' opt doing
+    for opt in "$@"; do
+        case "$opt" in
+            --dry-run) dry_run=1 ;;
+            --force) force=1 ;;
+            *) echo -e "${RED}Error: unknown option $opt${NC}"; return 1 ;;
+        esac
+    done
     _dev_grid_locate || return 1
     local -a added removed
     local -A labels_of
@@ -1301,6 +1329,14 @@ _dev_grid_prune() {
         if (( dry_run )); then
             echo "  would remove tab ${index} (${workspace:t})"
             continue
+        fi
+        if (( ! force )); then
+            doing="$(_dev_agent_doing "$(_dev_tab_agent_state "$window_id")")"
+            if [[ -n "$doing" ]]; then
+                echo -e "${RED}Kept tab ${index}: its agent ${doing}. Pass --force to stop it${NC}"
+                rc=1
+                continue
+            fi
         fi
         if _dev_close_tab "$window_id"; then
             echo -e "${GREEN}✓ Removed tab ${index} (${workspace:t})${NC}"
@@ -1343,7 +1379,7 @@ _dev_grid_kill() {
             done
         # The kill takes the coordinator too, and it may be mid-turn.
         if tmux has-session -t "=${coord}" 2>/dev/null; then
-            doing="$(_dev_agent_doing "$(tmux capture-pane -p -t "=${coord}:" 2>/dev/null | _dev_agent_screen_state)")"
+            doing="$(_dev_agent_doing "$(_dev_agent_capture "$coord" | _dev_agent_screen_state)")"
             [[ -n "$doing" ]] && busy+=("the coordinator: its agent ${doing}")
         fi
     fi
@@ -1424,21 +1460,41 @@ _dev_close_tab() {
     return 0
 }
 
+# Parse a single target before resolving or closing anything. An accidental
+# second tab number must never silently replace the intended target.
+_dev_grid_target_args() {
+    local verb="$1" targets=0
+    shift
+    while (( $# )); do
+        case "$1" in
+            --force) force=1 ;;
+            --dry-run) dry_run=1 ;;
+            --yes)
+                if [[ "$verb" != remove ]]; then
+                    echo -e "${RED}Error: unknown option $1${NC}" >&2
+                    return 1
+                fi
+                yes=1 ;;
+            --pane) _dev_need_value "$1" $# || return 1; pane="$2"; shift; (( ++targets )) ;;
+            -*) echo -e "${RED}Error: unknown option $1${NC}" >&2; return 1 ;;
+            *) ws="$1"; (( ++targets )) ;;
+        esac
+        shift
+    done
+    if (( targets > 1 )); then
+        echo -e "${RED}Error: dev grid ${verb} accepts only one tab${NC}" >&2
+        return 1
+    fi
+    return 0
+}
+
 # Closes a tab and its popups but keeps its worktree, files and branch, so
 # `dev grid sync` opens it again. An agent that is working, waiting for an
 # answer, or whose screen dev cannot read could lose a turn, so its tab needs a
 # "y" on a terminal or --force.
 _dev_grid_close() {
     local ws="" dry_run=0 force=0 pane=""
-    while (( $# )); do
-        case "$1" in
-            --dry-run) dry_run=1; shift ;;
-            --force) force=1; shift ;;
-            --pane) _dev_need_value "$1" $# || return 1; pane="$2"; shift 2 ;;
-            -*) echo -e "${RED}Error: unknown option $1${NC}"; return 1 ;;
-            *) ws="$1"; shift ;;
-        esac
-    done
+    _dev_grid_target_args close "$@" || return 1
     local repo grid_session index
     if [[ -n "$pane" ]]; then
         _dev_grid_tab_of_pane "$pane" close || return 1
@@ -1484,11 +1540,29 @@ _dev_agent_doing() {
     esac
 }
 
+# Read and send to the same pane, even in a previously split popup. Only
+# older sessions without a launch stamp may fall back to the active pane.
+_dev_agent_pane() {
+    local session="$1" recorded active
+    IFS='|' read -r recorded active <<< "$(tmux display-message -p -t "=${session}:" '#{@dev_agent_pane}|#{pane_id}' 2>/dev/null)"
+    [[ -n "$active" ]] || return 1
+    if [[ -n "$recorded" && "$recorded" != "$active" ]]; then
+        [[ "$recorded" == %<-> && "$(tmux display-message -p -t "$recorded" '#{session_name}' 2>/dev/null)" == "$session" ]] || return 1
+    fi
+    print -r -- "${recorded:-$active}"
+}
+
+_dev_agent_capture() {
+    local pane
+    pane="$(_dev_agent_pane "$1")" || return 1
+    tmux capture-pane -p -t "$pane" 2>/dev/null
+}
+
 # What a tab's agent is doing, as dev agent status reads it, or none.
 _dev_tab_agent_state() {
     local session
     if session="$(_dev_agent_session_of "$(tmux show-options -w -t "$1" -qv @dev_ws_id)")"; then
-        tmux capture-pane -p -t "=${session}:" 2>/dev/null | _dev_agent_screen_state
+        _dev_agent_capture "$session" | _dev_agent_screen_state
     else
         print -r -- none
     fi
@@ -1528,16 +1602,7 @@ _dev_grid_pick_tab() {
 # commits stays a deliberate `git branch -d`.
 _dev_grid_remove() {
     local ws="" force=0 dry_run=0 yes=0 pane=""
-    while (( $# )); do
-        case "$1" in
-            --force) force=1; shift ;;
-            --dry-run) dry_run=1; shift ;;
-            --yes) yes=1; shift ;;
-            --pane) _dev_need_value "$1" $# || return 1; pane="$2"; shift 2 ;;
-            -*) echo -e "${RED}Error: unknown option $1${NC}"; return 1 ;;
-            *) ws="$1"; shift ;;
-        esac
-    done
+    _dev_grid_target_args remove "$@" || return 1
     local repo grid_session index
     if [[ -n "$pane" ]]; then
         # prefix X: the tab the key was pressed in.
@@ -1609,8 +1674,36 @@ _dev_grid_remove() {
         fi
     fi
 
+    # While the prompt was open an editor could save, a branch could switch
+    # or the workspace could move. A custom hook may drop a database too.
+    if (( ! yes && ! gone )); then
+        local confirmed_branch="$branch"
+        if [[ "$(_dev_text_get -w -t "$window_id" @dev_workspace)" != "$workspace" ]] ||
+           ! _dev_worktrees "$repo" 2>/dev/null | tail -n +2 | grep -qxF -- "${workspace:A}" ||
+           ! _dev_workspace_git "$workspace" || [[ "$branch" != "$confirmed_branch" ]]; then
+            echo -e "${RED}Workspace changed during confirmation. Check tab ${index} and try again${NC}"
+            return 1
+        fi
+        if (( ! force && changes )); then
+            echo -e "${RED}Refusing: tab ${index} now has uncommitted changes${NC}"
+            return 1
+        fi
+    fi
+
+    # --yes confirms deletion. Only --force permits interrupting a turn.
+    # Check after the prompt, immediately before invoking the cleanup hook.
+    if (( ! force )); then
+        local doing="$(_dev_agent_doing "$(_dev_tab_agent_state "$window_id")")"
+        if [[ -n "$doing" ]]; then
+            echo -e "${RED}Not removing tab ${index}: its agent ${doing}. Stop it first or pass --force${NC}"
+            return 1
+        fi
+    fi
+
     if (( gone )); then
-        git -C "$repo" worktree prune 2>/dev/null
+        # Pruning here would drop every missing worktree's registration.
+        _dev_close_tab "$window_id" || return 1
+        return 0
     elif [[ -n "$remove_cmd" ]]; then
         # A detached worktree has no branch; "(detached abc123)" is display text.
         local real_branch="$branch"
@@ -1633,8 +1726,11 @@ _dev_grid_remove() {
         fi
     fi
 
-    # The worktree is gone: its popups and tab go with it.
-    _dev_close_tab "$window_id"
+    if [[ -e "$workspace" || -L "$workspace" ]]; then
+        echo -e "${RED}Tab ${index} is kept: ${workspace} still exists after removal${NC}"
+        return 1
+    fi
+    _dev_close_tab "$window_id" || return 1
     echo -e "${GREEN}✓ Removed tab ${index} (${label})${NC}"
 }
 
@@ -1682,6 +1778,1791 @@ _dev_center_text() {
     echo "${left_pad}${text}${right_pad}"
 }
 
+# Keep the optional workflow portable across the one-file installer and tap.
+# A separate descriptor leaves stdin available to checks and interactive tools.
+_dev_factory() {
+    if ! command -v python3 >/dev/null; then
+        print -u2 -- "dev factory requires Python 3.9 or later"
+        return 1
+    fi
+    local -x DEV_FACTORY_CREATE_HOOK="" DEV_FACTORY_SCRIPT="$DEV_SCRIPT"
+    [[ "$1" == doctor ]] && DEV_FACTORY_CREATE_HOOK="$(_dev_cfg worktree_create_cmd)"
+    # Read once. Older macOS Python reopens /dev/fd/3 after probing it,
+    # which can start execution partway through the script.
+    command python3 -I -c 'import os; exec(compile(os.fdopen(3, "rb").read(), "dev factory", "exec"))' "$@" 3<<'DEV_FACTORY_PY'
+"""Portable task briefs, verification history and practice for a Git worktree."""
+import argparse
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+CLI = ["zsh", os.environ.pop("DEV_FACTORY_SCRIPT")]
+PLAYBOOKS = {
+    "general": "",
+    "bug": "Identify a minimal reproducer. Confirm the failure mechanism, identify sibling paths, and show the regression test fails without the fix.",
+    "feature": "Map each acceptance criterion to an observable result. Include a boundary case, a refusal case when applicable and a real user journey.",
+    "refactor": "Document the current contract. Check parity against representative inputs before and after, including error behavior. Separate behavior changes.",
+    "performance": "Record a repeatable baseline and workload. Compare the same metric under the same conditions and verify output equivalence.",
+    "investigate": "Read only. Rank hypotheses, seek disconfirming evidence, cite sources, and propose the smallest experiment that separates the remaining explanations.",
+}
+
+MODES = {
+    "build": "Reproduce the problem with a failing test. Explain the failure, implement the smallest fix, rerun, inspect the actual result and request review.",
+    "review": "Read only. Check the acceptance criteria independently. Report concrete failures with file, line, reproduction and impact. Separate tested facts from assumptions.",
+    "coach": "The learner writes the implementation. Ask them to predict the next result, then offer one hint and wait. Verify examples in isolation. Do not edit their source or reveal a solution unasked.",
+    "teach": "Build with a worked tutorial. Show the failing test first, exact placement, rationale and expected output for each step. Verify each example and finish with a transfer exercise.",
+}
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="dev factory", description=__doc__, allow_abbrev=False)
+    sub = p.add_subparsers(dest="action", required=True)
+
+    def command(name, help_text):
+        return sub.add_parser(name, help=help_text, allow_abbrev=False)
+
+    panel = command("board", "browse running grids, inspect work and dispatch briefs")
+    panel.add_argument("--attention", action="store_true")
+    form = panel.add_mutually_exclusive_group()
+    form.add_argument("--json", action="store_true")
+    form.add_argument("--once", action="store_true")
+    doctor = command("doctor", "inspect project guidance and integration warnings")
+    gate = command("gate", "ask the configured project merge guard for a PR dry run")
+    gate.add_argument("pr", type=int)
+    doctor.add_argument("--claude", action="store_true", help="also inspect local Claude workflow references")
+    command("profile", "show or initialize local project settings").add_argument("--init", action="store_true")
+    recent = command("recent", "find tasks across local clones, even without tmux")
+    queue = command("queue", "list or add local goals without launching agents")
+    queue.add_argument("goals", nargs="*")
+    queue.add_argument("--stdin", action="store_true", help="one goal per line")
+    queue.add_argument("--drop", type=int, help="remove a queued goal by number")
+    begin = command("begin", "start a task for this worktree and branch")
+    begin.add_argument("goal")
+    take = command("take", "move a queued goal into the current worktree")
+    take.add_argument("id", type=int)
+    start = command("run", "run the current build task or assign queued goals to linked worktrees")
+    resume = command("resume", "continue a saved run without repeating completed steps")
+    for cmd in (start, resume):
+        cmd.add_argument("--lane", type=Path, action="append", default=[], help="worktree path (repeatable)")
+        cmd.add_argument("--dry-run", action="store_true", help="preview without claiming tasks or running commands")
+        cmd.add_argument("--through", choices=("build", "checks", "review"), default="review")
+    confirm = resume.add_mutually_exclusive_group()
+    confirm.add_argument("--retry", action="store_true", help="repeat a failed or interrupted step after inspection")
+    confirm.add_argument("--recheck", action="store_true", help="verify edits with all checks and a fresh review")
+    for cmd in (begin, take):
+        cmd.add_argument("--kind", choices=PLAYBOOKS, default="general")
+        cmd.add_argument("--accept", help="observable acceptance criterion (defaults to the goal)")
+        cmd.add_argument("--mode", choices=MODES, help="defaults to the project mode or build")
+        cmd.add_argument("--risk", choices=("low", "medium", "high"), default="high")
+        cmd.add_argument("--new", action="store_true", help="archive the current task and start another")
+    brief = command("brief", "render a portable Markdown brief")
+    output = brief.add_mutually_exclusive_group()
+    output.add_argument("--save", action="store_true", help="print a private file path for agent start --brief")
+    output.add_argument("--stats", action="store_true", help="compare compact and full sizes in bytes")
+    brief.add_argument("--full", action="store_true", help="include older check runs and handoffs")
+    brief.add_argument("--review", action="store_true", help="request a read-only review")
+    brief.add_argument("--task", type=int, help="read a previous task from this worktree")
+    check = command("check", "run a named local check or NAME -- COMMAND [ARG ...]")
+    check.add_argument("name")
+    check.add_argument("argv", nargs="*")
+    retro = command("retro", "summarize repeated failures, recoveries and lessons for this repository")
+    status = command("status", "show the current task and evidence")
+    command("timeline", "show recorded automation attempts and verdicts").add_argument("--json", action="store_true")
+    command("handoff", "record findings, open questions and the next step").add_argument("note")
+    command("history", "list tasks in this worktree")
+    learn = command("learn", "save a candidate lesson and recall exercise")
+    learn.add_argument("lesson")
+    learn.add_argument("--exercise", required=True)
+    command("lessons", "list this project's lessons")
+    for name, help_text in (("promote", "include a lesson in project briefs"), ("retire", "stop using a lesson")):
+        command(name, help_text).add_argument("id", type=int)
+    practice = command("practice", "practice a due exercise or review a lesson by ID")
+    practice.add_argument("id", type=int, nargs="?")
+    choice = practice.add_mutually_exclusive_group()
+    choice.add_argument("--reveal", action="store_true")
+    choice.add_argument("--grade", choices=("again", "good"))
+    for cmd in (doctor, status, retro, recent, queue):
+        cmd.add_argument("--json", action="store_true")
+    return p
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def git(*args, cwd=None):
+    r = subprocess.run(["git", "--no-optional-locks", *args], cwd=cwd, capture_output=True)
+    if r.returncode:
+        raise ValueError("Cannot read Git workspace. Run inside a checkout with a commit.")
+    return os.fsdecode(r.stdout).rstrip("\n")
+
+
+def snapshot(cwd=None):
+    head = git("rev-parse", "--verify", "HEAD", cwd=cwd)
+    dirty = bool(git("status", "--porcelain", "--untracked-files=normal", cwd=cwd))
+    return head, dirty
+
+
+def capabilities(root, common):
+    # A linked branch may omit a controller that owns the entire clone.
+    roots = [root]
+    if common.name == ".git":
+        roots.append(common.parent)
+
+    def has(path):
+        return any((base / path).is_file() for base in roots)
+
+    def skill(name):
+        return any(has(f"{folder}/skills/{name}/SKILL.md") for folder in (".agents", ".claude"))
+
+    grid = has("bin/agent-grid") or skill("grid-controller")
+    return dict(owner="agent-grid" if grid else "local", harness=skill("harness-task"),
+                rcl=skill("rcl-converge"))
+
+
+def project(args, root, common, linked):
+    tools = capabilities(root, common)
+    grid = tools["owner"] == "agent-grid"
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    profile = config / "dev-session-manager/factory" / (digest(str(common)) + ".json")
+    defaults = {"workflow": [], "checks": {}, "linked_only": grid, "requires": [], "mode": "build",
+                "guarded_merge": False, "automation": None}
+    if args.action == "profile" and args.init:
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        with profile.open("x") as f:
+            print(json.dumps(defaults, indent=2), file=f)
+        print(profile)
+        return
+    data = json.loads(profile.read_text()) if profile.exists() else {}
+    if not isinstance(data, dict) or data.keys() - defaults.keys():
+        raise ValueError("Invalid profile. Expected workflow, checks, requires, mode, guarded_merge, automation and linked_only.")
+    settings = {**defaults, **data}
+    if type(settings["guarded_merge"]) is not bool:
+        raise ValueError("guarded_merge must be true or false.")
+    if not isinstance(settings["mode"], str) or settings["mode"] not in MODES:
+        raise ValueError("Unknown profile mode.")
+
+    def strings(items):
+        return isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items)
+
+    if not strings(settings["workflow"]) or type(settings["linked_only"]) is not bool:
+        raise ValueError("Expected workflow to be a list of strings and linked_only a boolean.")
+    required = settings["requires"]
+    if not strings(required) or any(Path(name).is_absolute() or ".." in Path(name).parts for name in required):
+        raise ValueError("Profile requires must list relative filenames in this checkout.")
+    missing = [name for name in required if not (root / name).is_file()]
+    checks = settings["checks"]
+    if not isinstance(checks, dict) or any(not re.fullmatch(r"[\w.-]+", name) or not argv or
+                                           not strings(argv) for name, argv in checks.items()):
+        raise ValueError("Profile checks must map names to nonempty argument lists.")
+    auto = settings["automation"]
+    if auto is not None:
+        if not isinstance(auto, dict) or auto.keys() - {"jobs", "build", "review"} or not checks:
+            raise ValueError("Automation needs named checks and a build/review configuration.")
+        jobs = auto.setdefault("jobs", 1)
+        if type(jobs) is not int or not 1 <= jobs <= 8:
+            raise ValueError("Automation jobs must be an integer from 1 to 8.")
+        for role, sandbox in (("build", "workspace-write"), ("review", "read-only")):
+            if auto.get(role) == "codex":
+                auto[role] = ["codex", "exec", "--ephemeral", "--sandbox", sandbox, "-"]
+            if not auto.get(role) or not strings(auto[role]):
+                raise ValueError("Set automation " + role + " to codex or a nonempty argument list.")
+    if args.action == "profile":
+        print(profile)
+        print(json.dumps(settings, indent=2))
+        return
+    guidance, seen = [], set()
+    for name in ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", "CONTRIBUTING.md",
+                 ".agents/skills", ".claude/skills", ".claude/rules", ".cursor/rules", "docs/rules"):
+        path = root / name
+        if path.exists():
+            identity = path.stat()
+            key = identity.st_dev, identity.st_ino
+            if (name == "CLAUDE.md" and "AGENTS.md" in guidance and key not in seen
+                    and identity.st_size <= 128 and path.is_file() and not path.is_symlink()
+                    and path.read_bytes().strip() in (b"@AGENTS.md", b"@./AGENTS.md")):
+                continue
+            if key not in seen:
+                guidance.append(name)
+                seen.add(key)
+    settings.update(tools)
+    if args.action != "doctor":
+        return settings, guidance, missing
+
+    marker = (root / ".claude/learning-mode").is_file()
+    warnings = ["Missing required file " + name for name in missing]
+    if settings["linked_only"] and not linked:
+        warnings.append("Builds need a linked worktree. Check its provisioning before use.")
+    hook = os.environ.get("DEV_FACTORY_CREATE_HOOK", "")
+    if grid and "provision" in hook and re.search(r"\|\|\s*true\b", hook):
+        warnings.append("The worktree create hook may mask a provisioning failure with || true.")
+    if marker:
+        warnings.append("Learning marker present. Confirm whether you want coach or teach mode.")
+    if args.claude:
+        home = Path.home() / ".claude"
+        workflow = home / "skills/feature-dev-workflow/SKILL.md"
+        text = workflow.read_text() if workflow.is_file() else ""
+        for role in sorted((home / "agents-retired").glob("*.md")):
+            if role.stem in text and not (home / "agents" / role.name).exists():
+                warnings.append("Feature workflow references retired role " + role.stem)
+        stop = home / "hooks/elixir-stop-check.sh"
+        if grid and stop.is_file() and re.search(r"(^|\$\()mix compile\b", stop.read_text(), re.M):
+            warnings.append("Claude Stop hook invokes mix compile directly. Check agent-grid heavy routing.")
+    report = dict(root=str(root), profile=str(profile), linked=linked, linked_only=settings["linked_only"],
+                  guidance=guidance, missing=missing, learning_marker=marker, checks=list(checks), warnings=warnings,
+                  mode=settings["mode"], guarded_merge=settings["guarded_merge"],
+                  automation_jobs=auto["jobs"] if auto else 0, **tools)
+    if args.json:
+        print(json.dumps(report))
+    else:
+        print(root, "(linked)" if linked else "(primary)")
+        print("Profile ", profile if profile.exists() else "defaults (factory profile --init to customize)")
+        print("Guidance", ", ".join(guidance) or "none found")
+        print("Workflow", tools["owner"], "·", settings["mode"],
+              "· detected skills:", ", ".join(k for k in ("harness", "rcl") if tools[k]) or "none")
+        if grid:
+            print("Agent Grid owns dispatch. Use the existing controller for assignments and reviews.")
+        if settings["guarded_merge"]:
+            print("PR status via bin/guarded-merge --dry-run (on demand only)")
+        print("Checks  ", ", ".join(checks) or "none configured")
+        print("Automation", str(auto["jobs"]) + " configured slot(s)" if auto else "off")
+        for warning in warnings:
+            print("!", warning)
+
+
+def database(directory, read_only=False):
+    path = directory / "tasks.sqlite3"
+    if read_only and path.is_file():
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+        db.row_factory = sqlite3.Row
+        return db
+    if not read_only:
+        directory.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(":memory:" if read_only else path, timeout=5)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY, workspace TEXT, branch TEXT, goal TEXT,
+            acceptance TEXT, mode TEXT, risk TEXT, base TEXT, kind TEXT DEFAULT 'general');
+        CREATE TABLE IF NOT EXISTS checks(
+            id INTEGER PRIMARY KEY, task INTEGER, name TEXT, head TEXT, dirty INTEGER,
+            signature TEXT, started INTEGER, exit INTEGER);
+        CREATE TABLE IF NOT EXISTS notes(task INTEGER, body TEXT);
+        CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT UNIQUE NOT NULL);
+        CREATE TABLE IF NOT EXISTS deliveries(
+            id INTEGER PRIMARY KEY, task INTEGER, tool TEXT, fingerprint TEXT,
+            state TEXT, started INTEGER);
+        CREATE INDEX IF NOT EXISTS deliveries_by_task ON deliveries(task, id);
+        CREATE TABLE IF NOT EXISTS execution(
+            id INTEGER PRIMARY KEY, task INTEGER, step TEXT, state TEXT, detail TEXT,
+            revision TEXT, recipe TEXT, runner TEXT, recorded INTEGER);
+        CREATE INDEX IF NOT EXISTS execution_by_task ON execution(task, id);
+        CREATE TABLE IF NOT EXISTS lessons(
+            id INTEGER PRIMARY KEY, task INTEGER, lesson TEXT, exercise TEXT,
+            state TEXT DEFAULT 'candidate', due INTEGER DEFAULT 0, streak INTEGER DEFAULT 0);
+    """)
+    if "kind" not in {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}:
+        db.execute("BEGIN IMMEDIATE")
+        if "kind" not in {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}:
+            db.execute("ALTER TABLE tasks ADD COLUMN kind TEXT DEFAULT 'general'")
+        db.commit()
+    return db
+
+
+def learning(db, args):
+    if args.action == "lessons":
+        for item in db.execute("SELECT * FROM lessons ORDER BY id"):
+            print(f"#{item['id']}  {item['state']}  task {item['task']}  {item['lesson']}")
+        return
+    if args.id is None and (args.grade or args.reveal):
+        raise ValueError("Give a lesson ID to reveal or grade an exercise.")
+    if args.id is not None:
+        row = db.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+        if not row:
+            raise ValueError("Unknown lesson.")
+    else:
+        row = db.execute("SELECT * FROM lessons WHERE state!='retired' AND due<=? ORDER BY due,id LIMIT 1",
+                         (int(time.time()),)).fetchone()
+        if not row:
+            print("No exercises due.")
+            return
+    if args.action in ("promote", "retire"):
+        state = "promoted" if args.action == "promote" else "retired"
+        db.execute("UPDATE lessons SET state=? WHERE id=?", (state, row["id"]))
+        print(f"Lesson {row['id']} {state}.")
+    elif args.grade:
+        streak = row["streak"] + 1 if args.grade == "good" else 0
+        days = (0, 1, 3, 7, 14, 30)[min(streak, 5)]
+        db.execute("UPDATE lessons SET streak=?,due=? WHERE id=?",
+                   (streak, int(time.time()) + days * 86400, row["id"]))
+        print(f"Review in {days} days." if days else "Due again now.")
+    else:
+        print(f"#{row['id']}  {row['lesson'] if args.reveal else row['exercise']}")
+
+
+def retrospective(db, args):
+    # Multiple retries on one task are different from a recurring problem.
+    stats = {}
+    for name, runs, failures, tasks, recovered in db.execute("""
+        WITH attempts AS (
+            SELECT name, task, count(*) AS runs, sum(exit != 0) AS failures,
+                   max(CASE WHEN exit != 0 THEN id END) AS last_failure,
+                   max(CASE WHEN exit = 0 THEN id END) AS last_success
+            FROM checks WHERE exit IS NOT NULL GROUP BY name,task
+        )
+        SELECT name,sum(runs),sum(failures),count(last_failure),
+               sum(CASE WHEN last_success > last_failure THEN 1 ELSE 0 END)
+        FROM attempts GROUP BY name ORDER BY count(last_failure) DESC,name
+    """):
+        stats[name] = dict(runs=runs, failures=failures, failed_tasks=tasks, recovered_tasks=recovered)
+    lessons = dict(db.execute("SELECT state,count(*) FROM lessons GROUP BY state"))
+    if args.json:
+        print(json.dumps(dict(checks=stats, lessons=lessons)))
+        return
+    print("Check history by name across this repository")
+    for name, item in stats.items():
+        print(f"{name}  {item['failures']}/{item['runs']} failed  "
+              f"{item['failed_tasks']} tasks affected  {item['recovered_tasks']} later passed")
+        if item["failed_tasks"] > 1:
+            print("  Compare the causes. If the same mistake recurs, add a regression test or practice exercise.")
+    print(f"{lessons.get('candidate', 0)} lessons awaiting review · {lessons.get('promoted', 0)} promoted")
+
+
+def branch_name(cwd=None):
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
+    return branch if branch != "HEAD" else "HEAD@" + git("rev-parse", "HEAD", cwd=cwd)
+
+
+def run_check(db, args, task, configured, original_mask, execute=None):
+    if not re.fullmatch(r"[\w.-]+", args.name):
+        raise ValueError("Use a simple check name.")
+    if args.argv and args.name in configured:
+        raise ValueError("Cannot override a configured check.")
+    if args.argv and sys.argv[3:4] != ["--"]:
+        raise ValueError("Separate the check name and command with --.")
+    argv = configured.get(args.name, args.argv)
+    if not argv:
+        raise ValueError("Unknown check. Use check NAME -- COMMAND [ARG ...].")
+    head, dirty = snapshot(task["workspace"])
+    run = db.execute("INSERT INTO checks(task,name,head,dirty,signature,started) VALUES(?,?,?,?,?,?)",
+                     (task["id"], args.name, head, dirty, digest(json.dumps(argv)), int(time.time())))
+    db.commit()  # Never hold the database lock while an external check runs.
+    try:
+        code = execute(argv) if execute else subprocess.run(argv, umask=original_mask).returncode
+        if code < 0:
+            code = 128 - code
+    except OSError as exc:
+        print("Could not start check:", exc.strerror, file=sys.stderr)
+        code = 127
+    after, changed = snapshot(task["workspace"])
+    invalidated = after != head or branch_name(task["workspace"]) != task["branch"]
+    db.execute("UPDATE checks SET exit=?,dirty=? WHERE id=?",
+               (code, 2 if invalidated else int(dirty or changed), run.lastrowid))
+    return code
+
+
+def last_delivery(db, task):
+    # Read-only clients can encounter a database from before delivery tracking.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone():
+        return None
+    row = db.execute("SELECT tool,state,started FROM deliveries WHERE task=? ORDER BY id DESC LIMIT 1",
+                     (task,)).fetchone()
+    return dict(row) if row else None
+
+
+def evidence(db, task, configured, current=None):
+    head, dirty = current or snapshot(task["workspace"])
+    if current is None:
+        rows = db.execute("SELECT * FROM checks WHERE task=? ORDER BY id", (task["id"],))
+    else:
+        # Board refreshes only need the most recent result for each check.
+        rows = db.execute("SELECT * FROM checks WHERE id IN "
+                          "(SELECT MAX(id) FROM checks WHERE task=? GROUP BY name)", (task["id"],))
+    results = dict.fromkeys(configured, "missing")
+    checks = []
+    for record in rows:
+        check = dict(record)
+        signature = check.pop("signature")
+        name = check["name"]
+        checks.append(check)
+        if check["dirty"] == 2 or head != check["head"] or (
+                name in configured and signature != digest(json.dumps(configured[name]))):
+            result = "stale"
+        elif check["exit"] is None:
+            result = "incomplete"
+        elif check["exit"] != 0:
+            result = "failed"
+        elif dirty and check["dirty"]:
+            result = "working-tree"
+        elif dirty or check["dirty"]:
+            result = "stale"
+        else:
+            result = "passed"
+        results[name] = result
+    notes = []
+    if current is None:
+        notes = [r[0] for r in db.execute("SELECT body FROM notes WHERE task=? ORDER BY rowid", (task["id"],))]
+    return dict(task=dict(task), head=head, dirty=dirty, checks=checks, results=results, handoffs=notes,
+                delivery=last_delivery(db, task["id"]))
+
+
+def render(db, task, report, guidance, settings, review, full=False, automated=False):
+    mode = "review" if review else task["mode"]
+    managed = settings["owner"] == "agent-grid"
+    steps = [f"# Task {task['id']} · {task['goal']}"]
+    if task["acceptance"] != task["goal"]:
+        steps += ["", "Acceptance", task["acceptance"]]
+    steps += ["", f"Workspace  {task['workspace']}  ({task['branch']})",
+              f"HEAD  {report['head']}" + ("  (uncommitted edits)" if report["dirty"] else ""),
+              f"Mode  {mode}    Risk  {task['risk']}"]
+    if managed:
+        steps.append("Agent Grid owns assignment and delivery. Resume the assigned workflow only. Do not start another worker or review.")
+    if settings["harness"]:
+        steps.append("Use the existing harness-task workflow for tracked work. Check ownership and current ticket comments.")
+    if settings["rcl"]:
+        steps.append("Use the project's rcl-converge workflow and current enforced PR evidence. Do not duplicate a council run.")
+    if automated:
+        steps.append("Reproduce, test and implement locally. Leave edits for the scheduler to verify and review. Do not commit, publish or launch other agents.")
+    elif not managed or mode != "build":
+        steps.append(MODES[mode])
+    steps += ["", "Read the applicable project guidance before planning. Resolve conflicts with the owner."]
+    steps.extend("- " + name for name in guidance)
+    if task["kind"] != "general":
+        steps += ["", f"Playbook · {task['kind']}", PLAYBOOKS[task["kind"]]]
+    if mode == "review":
+        steps.append("Inspect existing evidence for the playbook. Do not implement, commit or publish changes.")
+    elif not managed and task["risk"] == "high" and not automated:
+        steps.append("Identify failure modes, rollback and invariant tests. Require an independent review before release.")
+    elif not managed and task["risk"] == "medium":
+        steps.append("Write a test specification before implementation. Verify it independently after the change.")
+    if settings["workflow"]:
+        steps.append("Project workflow (apply only the steps allowed by this task mode)")
+        steps.extend("- " + item for item in settings["workflow"])
+    if report["checks"] or not automated:
+        steps += ["", "Verification history"]
+    checks = report["checks"] if full else list({r["name"]: r for r in report["checks"]}.values())
+    for check in checks:
+        code = check["exit"]
+        outcome = "incomplete" if code is None else f"exit {code}"
+        steps.append(f"- {check['name']} at {check['head'][:10]} · {outcome}")
+    if not automated:
+        steps += ["", "Latest local results"]
+        steps.extend(f"- {k} · {v}" for k, v in report["results"].items())
+        if not report["results"]:
+            steps.append("No local checks recorded.")
+        steps += ["Local checks do not establish acceptance, CI, review or merge approval."]
+    notes = report["handoffs"]
+    if notes:
+        steps += ["", "Handoff notes (oldest first)" if full else "Latest handoff", *(notes if full else notes[-1:])]
+    if not full and (len(notes) > 1 or len(checks) < len(report["checks"])):
+        steps += [f"Earlier history omitted. See dev factory brief --full --task {task['id']} for prior decisions and blockers."]
+    lessons = db.execute("SELECT id,lesson FROM lessons WHERE state='promoted' ORDER BY id").fetchall()
+    if lessons:
+        steps += ["", "Reviewed project lessons"]
+        steps.extend(f"- #{r[0]} {r[1]}" for r in lessons)
+    if automated:
+        return "\n".join(steps)
+    steps += ["", "Return what changed, what you actually verified, remaining risks and the next step.",
+              "Stop before publishing or merging unless explicitly authorized."]
+    return "\n".join(steps)
+
+
+def save_brief(directory, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".md", delete=False) as out:
+        print(text, file=out)
+    return out.name
+
+
+@contextmanager
+def workspace_lock(directory, workspace):
+    # Exclude task replacement during delivery without blocking other worktrees.
+    import fcntl
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / (digest(workspace) + ".lock")).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("A task change or delivery is in progress for this worktree. Check for a running factory command.")
+        yield lock.fileno()
+
+
+def deliver(db, directory, task, head, text, request, mask):
+    # The workspace lock spans the send. The DB transaction does not.
+    # A crash leaves a durable unconfirmed receipt.
+    window, stamp, tool, _review, resend, *flags = request
+    fingerprint = digest(text)
+    if resend != "1":
+        last = last_delivery(db, task["id"])
+        if last and last["state"] == "unconfirmed":
+            raise ValueError("Previous delivery unconfirmed. Inspect the agent before using --resend.")
+        if db.execute("SELECT 1 FROM deliveries WHERE task=? AND tool=? AND fingerprint=? AND state='delivered'",
+                      (task["id"], tool, fingerprint)).fetchone():
+            print("Already delivered. No new message sent. Use --resend for an intentional repeat.")
+            return
+    path = save_brief(directory, text)
+    pending = db.execute("INSERT INTO deliveries(task,tool,fingerprint,state,started) VALUES(?,?,?,'unconfirmed',?)",
+                         (task["id"], tool, fingerprint, int(time.time()))).lastrowid
+    db.commit()
+    code = subprocess.call([*CLI, "__factory_start", window, stamp, task["branch"], head,
+                            task["workspace"], "--brief", path, "--cmd", tool, "--", *flags], umask=mask)
+    if code == 0:
+        db.execute("UPDATE deliveries SET state='delivered' WHERE id=?", (pending,))
+    elif code == 76:  # launcher refused before attempting any keystrokes
+        db.execute("DELETE FROM deliveries WHERE id=?", (pending,))
+        Path(path).unlink(missing_ok=True)
+        return 1
+    return code
+
+
+# Board snapshots only consult open, stamped grids. Do not import transcripts
+# or create task databases while browsing another project.
+def state_base():
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return state / "dev-session-manager/factory"
+
+
+def state_directory(common):
+    return state_base() / digest(str(common))
+
+
+def queued(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='queue'").fetchone():
+        return []
+    return [dict(r) for r in db.execute("SELECT id,goal FROM queue ORDER BY id")]
+
+
+def queue_goals(db, args):
+    if args.drop is not None:
+        if args.goals or args.stdin:
+            raise ValueError("Use --drop separately.")
+        if not db.execute("DELETE FROM queue WHERE id=?", (args.drop,)).rowcount:
+            raise ValueError("No such queued goal.")
+    if args.stdin or args.goals:
+        goals = args.goals + (sys.stdin.read().splitlines() if args.stdin else [])
+        db.executemany("INSERT OR IGNORE INTO queue(goal) VALUES(?)", [(g.strip(),) for g in goals if g.strip()])
+    items = queued(db)
+    if args.json:
+        print(json.dumps(items))
+    else:
+        print("\n".join(safe_line(f"{r['id']}  {r['goal']}") for r in items) or "Queue empty.")
+
+
+def revision(root):
+    """Fingerprint the commit, index, unstaged edits and nonignored new files."""
+    head = git("rev-parse", "HEAD", cwd=root)
+    h = hashlib.sha256(head.encode())
+    h.update(os.fsencode(git("ls-files", "--stage", "-z", cwd=root)))
+    paths = git("ls-files", "--modified", "--others", "--exclude-standard", "-z", cwd=root)
+    for name in sorted(set(paths.split("\0")) - {""}):
+        path = root / name
+        item = hashlib.sha256()
+        if path.is_symlink():
+            item.update(b"link:" + os.fsencode(os.readlink(path)))
+        elif path.is_file():
+            item.update(str(path.stat().st_mode).encode())
+            with path.open("rb") as f:
+                for block in iter(lambda: f.read(131072), b""):
+                    item.update(block)
+        elif path.exists():
+            raise ValueError("Inspect nested repositories or special files before automation.")
+        h.update(os.fsencode(name) + b"\0" + item.digest())
+    return h.hexdigest()
+
+
+def recipe(settings):
+    auto = settings["automation"]
+    adapters = [auto["build"], auto["review"]] if auto else None
+    return digest(json.dumps([adapters, list(settings["checks"].items()),
+                              settings["workflow"], settings["requires"], settings["mode"]]))
+
+
+def last_step(db, task):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='execution'").fetchone():
+        return None
+    row = db.execute("SELECT * FROM execution WHERE task=? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
+    return dict(row) if row else None
+
+
+def checks_current(db, event, settings):
+    # A manual rerun can supersede a successful check between scheduler invocations.
+    if event["step"] == "build":
+        return True
+    for name in settings["checks"]:
+        if event["step"] == "check " + name:
+            break
+        row = db.execute("SELECT exit FROM checks WHERE task=? AND name=? ORDER BY id DESC LIMIT 1",
+                         (event["task"], name)).fetchone()
+        if not row or row[0] != 0:
+            return False
+    return True
+
+
+def execution_status(db, task, settings):
+    event = last_step(db, task["id"])
+    if not event:
+        return None
+    root = Path(task["workspace"])
+    if event["state"] == "running":
+        # An abruptly killed process leaves an ambiguous attempt. Never replay it.
+        import fcntl
+        lock = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent / (digest(str(root)) + ".lock")
+        if lock.exists():
+            with lock.open() as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return event
+        event["state"] = "interrupted"
+    elif event["state"] in ("ready", "approved") and (
+            event["recipe"] != recipe(settings) or event["revision"] != revision(root)
+            or not checks_current(db, event, settings)):
+        event.update(state="stale", detail="Inputs changed since the saved step.")
+    return event
+
+
+def checkpoint(db, task, step, state, rev, signature, runner="", detail=""):
+    db.execute("""INSERT INTO execution(task,step,state,detail,revision,recipe,runner,recorded)
+                  VALUES(?,?,?,?,?,?,?,?)""",
+               (task["id"], step, state, detail, rev, signature, runner, int(time.time())))
+
+
+def require_local_build(args, root, common):
+    top, shared, local, branch = git("rev-parse", "--path-format=absolute", "--show-toplevel",
+                                     "--git-common-dir", "--git-dir", "--abbrev-ref", "HEAD", cwd=root).splitlines()
+    if root.resolve() != root or Path(top).resolve() != root or Path(shared).resolve() != common:
+        raise ValueError(f"{root} is not a worktree root in this clone.")
+    linked = Path(local).resolve() != common
+    settings, guidance, missing = project(args, root, common, linked)
+    if (settings["owner"] != "local" or settings["harness"] or settings["rcl"]
+            or settings["mode"] != "build" or (root / ".claude/learning-mode").exists()):
+        raise ValueError("Local automation disabled for managed workflows and learning or review modes.")
+    if not settings["automation"]:
+        raise ValueError("Configure automation and named checks in dev factory profile first.")
+    if missing or (not linked and (settings["linked_only"] or (args.action == "run" and args.lane))):
+        raise ValueError("Use a provisioned linked worktree. Missing: " + ", ".join(missing))
+    if branch == "HEAD":
+        raise ValueError("Automation needs a named branch.")
+    return settings, guidance, branch
+
+
+def popup_workspaces():
+    # Match live AI popups to stamped paths without capturing any pane text.
+    import shutil
+    if not shutil.which("tmux"):
+        return set()
+    result = subprocess.run(["tmux", "list-windows", "-a", "-F",
+                             "#{@dev_popup_kind}|#{@dev_ws_id}|#{@dev_workspace}"],
+                            capture_output=True, timeout=5)
+    if result.returncode:
+        if os.environ.get("TMUX"):
+            raise ValueError("Cannot confirm which tmux agents are open.")
+        return set()
+    rows = [line.split("|", 2) for line in os.fsdecode(result.stdout).splitlines()]
+    ids = {stamp for kind, stamp, _ in rows if stamp and kind == "ai"}
+    return {Path(os.fsdecode(bytes.fromhex(path[4:])) if path.startswith("hex:") else path).resolve()
+            for _, stamp, path in rows if path and stamp in ids}
+
+
+def next_step(args, db, task, event, rev, settings):
+    first = "check " + next(iter(settings["checks"]))
+    if args.action == "run":
+        if event:
+            raise ValueError("Already scheduled. Inspect status and use resume.")
+        return "build"
+    if not event:
+        raise ValueError("No saved execution to resume.")
+    step, state = event["step"], event["state"]
+    valid = checks_current(db, event, settings)
+    if args.recheck:
+        if step == "build" and state not in ("running", "failed"):
+            raise ValueError("No build attempt yet. Use resume.")
+        if snapshot(task["workspace"]) == (task["base"], False):
+            raise ValueError("No edits to verify. Inspect the workspace before retrying.")
+        if rev == event["revision"] and (state == "changes" or (
+                state == "approved" and valid and recipe(settings) == event["recipe"])):
+            raise ValueError("Nothing changed since the last verdict.")
+        return first
+    if state == "changes":
+        raise ValueError("Address the review findings, then resume --recheck.")
+    if state in ("failed", "running") and not args.retry:
+        raise ValueError(f"Inspect the failed or interrupted {step} before resume --retry.")
+    if not valid or rev != event["revision"] or recipe(settings) != event["recipe"]:
+        if step != "build":
+            raise ValueError("Stale inputs. Inspect edits and resume --recheck.")
+        if not args.retry or state == "ready":
+            raise ValueError("Build inputs changed. Inspect the checkout first.")
+    return None if state == "approved" else step
+
+
+def require_executables(lane, settings, step, through):
+    import shutil
+    auto = settings["automation"]
+    plan = [("build", auto["build"])]
+    plan.extend(("check " + name, argv) for name, argv in settings["checks"].items())
+    plan.append(("review", auto["review"]))
+    path = os.pathsep.join(str(lane / item) for item in os.get_exec_path())
+    active = False
+    for label, argv in plan:
+        active = active or step == label
+        if active:
+            command = str(lane / argv[0]) if "/" in argv[0] else argv[0]
+            if not shutil.which(command, path=path):
+                raise ValueError(f"Missing executable for {label}: {argv[0]}")
+        if (through == "build" and label == "build") or (through == "checks" and label == plan[-2][0]):
+            break
+
+
+def schedule(args, db, directory, common, root, original_mask):
+    from concurrent.futures import ThreadPoolExecutor
+    expected = os.environ.pop("DEV_FACTORY_RUN_EXPECT", "")
+    if any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
+        raise ValueError("Unset Git worktree overrides before scheduling.")
+    paths = args.lane or [root]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Use each worktree only once.")
+    assign = args.action == "run" and args.lane
+    with ExitStack() as locks:
+        # A single foreground coordinator per clone enforces the shared slot cap.
+        lease = locks.enter_context(workspace_lock(directory, "scheduler"))
+        busy = popup_workspaces()
+        goals = queued(db) if assign else []
+        if assign and not goals:
+            raise ValueError("Queue empty. Add goals with dev factory queue.")
+        plans = []
+        branches = set()
+        for index, lane in enumerate(paths):
+            if assign and index >= len(goals):
+                break
+            lock = locks.enter_context(workspace_lock(directory, str(lane)))
+            settings, _, branch = require_local_build(args, lane, common)
+            if index == 0:
+                signature = recipe(settings)
+            elif recipe(settings) != signature:
+                raise ValueError("Automation configuration changed during preflight.")
+            if branch in branches or lane in busy:
+                raise ValueError(f"Branch {branch} already in use. Close its agent before scheduling.")
+            branches.add(branch)
+            task = db.execute("SELECT * FROM tasks WHERE workspace=? AND branch=? ORDER BY id DESC LIMIT 1",
+                              (str(lane), branch)).fetchone()
+            if assign:
+                if task:
+                    raise ValueError(f"Existing task in {lane}. Choose a free lane.")
+                task = dict(workspace=str(lane), branch=branch, goal=goals[index]["goal"],
+                            base=git("rev-parse", "HEAD", cwd=lane), kind="general", mode="build", risk="high")
+                task["acceptance"] = task["goal"]
+            elif not task or task["mode"] != "build":
+                raise ValueError(f"Begin a build task in {lane} first.")
+            else:
+                task = dict(task)
+                if last_delivery(db, task["id"]):
+                    raise ValueError("Task already dispatched interactively. Inspect it before starting a new task.")
+            rev = revision(lane)
+            event = last_step(db, task["id"]) if not assign else None
+            if expected and json.loads(expected) != [
+                    task.get("id"), branch, git("rev-parse", "HEAD", cwd=lane), str(lane),
+                    recipe(settings), event["id"] if event else None]:
+                raise ValueError("Task or automation changed since confirmation. Refresh the board.")
+            step = next_step(args, db, task, event, rev, settings)
+            if args.action == "run" and snapshot(lane) != (task["base"], False):
+                raise ValueError(f"Start on a clean unchanged branch in {lane}.")
+            if step:
+                require_executables(lane, settings, step, args.through)
+                plans.append((index, task, step, rev, (lease, lock)))
+            print(safe_line(f"{branch} · {task['goal']} · {step or 'already approved'}"), flush=True)
+        if not plans:
+            return
+        auto = settings["automation"]
+        jobs = auto["jobs"]
+        print("Build:", safe_line(auto["build"][0]), "· fresh review:", safe_line(auto["review"][0]))
+        print(f"{jobs} slot(s) · checks: {', '.join(settings['checks'])} · through {args.through}", flush=True)
+        if args.dry_run:
+            return
+        db.execute("BEGIN IMMEDIATE")
+        for index, task, step, rev, _ in plans:
+            if assign:
+                if not db.execute("DELETE FROM queue WHERE id=? AND goal=?",
+                                  (goals[index]["id"], task["goal"])).rowcount:
+                    raise ValueError("Queue changed. Preview again.")
+                task["id"] = db.execute("""INSERT INTO tasks(workspace,branch,goal,acceptance,mode,risk,base,kind)
+                    VALUES(:workspace,:branch,:goal,:acceptance,:mode,:risk,:base,:kind)""", task).lastrowid
+            checkpoint(db, task, step, "ready", rev, signature)
+        db.commit()
+        import signal
+        import threading
+        stop = threading.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            locks.callback(signal.signal, sig, signal.signal(sig, lambda *_: stop.set()))
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(advance, args, directory, common, task, step, rev, signature, fds, original_mask, stop)
+                       for _, task, step, rev, fds in plans]
+            return max(f.result() for f in futures)
+
+
+def invoke(argv, root, prompt, output, fds, mask, stop):
+    import signal
+    # The child retains the lane and coordinator locks even on abrupt parent death.
+    with subprocess.Popen(argv, cwd=root, stdin=subprocess.PIPE, stdout=output,
+                          pass_fds=fds, umask=mask, start_new_session=True) as proc:
+        data = prompt.encode()
+        while not stop.is_set():
+            try:
+                proc.communicate(data, timeout=.5)
+                return proc.returncode
+            except subprocess.TimeoutExpired:
+                data = None
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise ValueError("Interrupted. Inspect partial work before resume --retry.")
+
+
+def advance(args, directory, common, task, step, rev, signature, fds, mask, stop):
+    root = Path(task["workspace"])
+    tag = f"#{task['id']} {task['branch']}"
+    with closing(database(directory)) as db:
+        runner = ""
+        def save(state, detail=""):
+            checkpoint(db, task, step, state, rev, signature, runner, detail)
+            db.commit()
+            print(safe_line(f"{tag} · {step} · {state} {detail}").rstrip(), flush=True)
+
+        def validate():
+            settings, guidance, branch = require_local_build(args, root, common)
+            if (branch != task["branch"] or recipe(settings) != signature
+                    or root in popup_workspaces()):
+                raise ValueError("Lane, profile or agent changed. Inspect before resuming.")
+            return settings, guidance
+
+        try:
+            while not stop.is_set():
+                checking = step.startswith("check ")
+                if (args.through == "build" and step != "build") or (
+                        args.through == "checks" and step == "review"):
+                    return 0
+                settings, guidance = validate()
+                if revision(root) != rev:
+                    raise ValueError("Workspace changed. Inspect before resuming.")
+                checks, auto = settings["checks"], settings["automation"]
+                name = step[6:] if checking else None
+                argv = checks[name] if checking else auto[step]
+                runner = Path(argv[0]).name
+                save("running")
+                if checking:
+                    options = argparse.Namespace(name=name, argv=[])
+                    code = run_check(db, options, task, checks, mask,
+                                     lambda cmd: invoke(cmd, root, "", None, fds, mask, stop))
+                elif step == "build":
+                    report = evidence(db, task, checks)
+                    prompt = render(db, task, report, guidance, settings, False, automated=True)
+                    code = invoke(argv, root, prompt, subprocess.DEVNULL, fds, mask, stop)
+                else:
+                    # Fresh process, no builder output, handoffs or prior review opinions.
+                    prompt = "\n".join([
+                        "Independent read-only review. Follow applicable project guidance.",
+                        "Goal: " + task["goal"],
+                        "Acceptance: " + task["acceptance"] if task["acceptance"] != task["goal"] else "",
+                        "Inspect git diff " + task["base"] + " and untracked files against the goal.",
+                        "Check correctness, regressions, tests and simplifications. Do not edit or dispatch.",
+                        "Local checks passed: " + ", ".join(checks),
+                        "Reply on one line only: APPROVE or CHANGES: <file, line, failure and reproduction>.",
+                    ])
+                    with tempfile.TemporaryFile() as out:
+                        code = invoke(argv, root, prompt, out, fds, mask, stop)
+                        out.seek(0)
+                        raw = out.read(2049)
+                        verdict = raw.decode("utf-8").strip() if len(raw) <= 2048 else ""
+                if code:
+                    raise ValueError(f"exit {code}. Inspect before resume --retry.")
+                validate()
+                after = revision(root)
+                if step == "build":
+                    if after == rev:
+                        raise ValueError("No changes from builder. Inspect before retrying.")
+                    rev = after
+                    step = "check " + next(iter(checks))
+                elif after != rev:
+                    raise ValueError("Workspace changed during verification. Inspect and resume --recheck.")
+                elif checking:
+                    names = list(checks)
+                    i = names.index(name) + 1
+                    step = "check " + names[i] if i < len(names) else "review"
+                elif verdict == "APPROVE":
+                    save("approved", "Local review only.")
+                    return 0
+                elif re.fullmatch(r"CHANGES: [^\r\n]+", verdict):
+                    save("changes", safe_line(verdict[9:]))
+                    return 1
+                else:
+                    raise ValueError("Invalid verdict. Inspect before resume --retry.")
+                runner = ""
+                save("ready")
+            return 130
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            db.rollback()
+            save("failed", str(exc))
+            return 1
+
+
+def recent_tasks():
+    # Consult only our own stores. A recorded path is a hint, never authority
+    # to start a session, open a file, or run a command after a restart.
+    from contextlib import closing
+    items = []
+    for path in state_base().glob("*/tasks.sqlite3"):
+        if not re.fullmatch("[a-f0-9]{64}", path.parent.name) or path.is_symlink() or path.parent.is_symlink():
+            continue
+        try:
+            modified = path.stat().st_mtime_ns
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
+                db.row_factory = sqlite3.Row
+                rows = db.execute("""
+                    SELECT t.id,t.workspace,t.branch,t.goal,t.mode,c.name AS last_check,c.exit
+                    FROM tasks t LEFT JOIN checks c ON c.id=(SELECT max(id) FROM checks WHERE task=t.id)
+                    WHERE t.id IN (SELECT max(id) FROM tasks GROUP BY workspace,branch)
+                    ORDER BY t.id DESC""")
+                for r in rows:
+                    item = dict(r)
+                    event = last_step(db, r["id"])
+                    if event:
+                        item.update(last_step=event["step"], last_state=event["state"])
+                    items.append((modified, item))
+        except (OSError, sqlite3.Error):
+            print("Skipped an unreadable factory store.", file=sys.stderr)
+    return [r for _, r in sorted(items, key=lambda pair: pair[0], reverse=True)]
+
+
+def recent_text(items):
+    lines = []
+    for r in items:
+        result = "no checks"
+        if r["last_check"]:
+            code = r["exit"]
+            result = r["last_check"] + (" incomplete" if code is None else f" exit {code}")
+        if r.get("last_step"):
+            result += f" · last recorded {r['last_step']} {r['last_state']}"
+        lines += [f"#{r['id']}  {r['goal']}  ·  {result}", f"  {r['workspace']}  ({r['branch']})"]
+    return safe_lines(lines) if lines else "No tasks recorded."
+
+
+def board_task(args, row):
+    root = Path(row["path"]).resolve()
+    info = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute",
+                           "--git-common-dir", "--git-dir", "--show-toplevel"],
+                          check=True, capture_output=True, text=True, timeout=4)
+    common, local, top = map(Path, info.stdout.splitlines())
+    if top.resolve() != root:
+        raise ValueError("Workspace is not a repository root")
+    settings, _, missing = project(args, root, common.resolve(), common != local)
+    row.update(owner=settings["owner"], harness=settings["harness"], rcl=settings["rcl"],
+               guarded_merge=settings["guarded_merge"],
+               default_mode=settings["mode"])
+    row["configured"] = settings["checks"]
+    if settings["automation"]:
+        row["recipe"] = recipe(settings)
+        row["adapters"] = [Path(settings["automation"][role][0]).name for role in ("build", "review")]
+    if missing or (settings["linked_only"] and common == local):
+        row["blocked"] = "Missing " + ", ".join(missing) if missing else "Build in a linked worktree"
+    store = state_directory(common.resolve()) / "tasks.sqlite3"
+    if not store.is_file():
+        return
+    branch = row["branch"]
+    if branch.startswith("(detached "):
+        branch = "HEAD@" + row["head"]
+    from contextlib import closing
+    with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
+        db.row_factory = sqlite3.Row
+        task = db.execute("SELECT * FROM tasks WHERE workspace=? AND branch=? ORDER BY id DESC LIMIT 1",
+                          (str(root), branch)).fetchone()
+        if task:
+            data = evidence(db, task, settings["checks"], (row["head"], bool(row["dirty"])))
+            event = execution_status(db, task, settings)
+            if event:
+                row["execution"] = {k: event[k] for k in ("id", "step", "state", "runner")}
+                row["execution_detail"] = event["detail"]
+            row.update(goal=task["goal"], acceptance=task["acceptance"], task=task["id"],
+                       mode=task["mode"], risk=task["risk"], kind=dict(task).get("kind", "general"),
+                       base=task["base"], results=data["results"], delivery=data["delivery"])
+
+
+def board_rows(args, target=None):
+    ids = [target["session"], target["window"]] if target else []
+    proc = subprocess.run([*CLI, "__board_rows", *ids], capture_output=True, timeout=30, check=True)
+    rows = []
+    for line in proc.stdout.decode("utf-8", "replace").split("\n"):
+        if not line:
+            continue
+        (session, window, repo, reason, tab, label, path, branch, changes, agent, ctx, _detail,
+         tool, _sid, head, upstream, ahead, behind) = line.split("\x1f")
+        row = dict(project=Path(repo).name, repo=repo, session=session, window=window, tab=int(tab),
+                   label=label, path=path, branch=branch, dirty=int(changes) if changes.isdigit() else None,
+                   agent=agent, ctx=int(ctx) if ctx.isdigit() else None, tool=tool, head=head,
+                   upstream=upstream or None, ahead=int(ahead) if ahead else None,
+                   behind=int(behind) if behind else None, goal="", results={}, configured={}, blocked="")
+        if head:
+            try:
+                board_task(args, row)
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+                row["blocked"] = "Cannot load task or profile. Check factory doctor."
+                reason = reason or "unavailable"
+        else:
+            row["blocked"] = "Workspace unavailable. Check the worktree before starting a task."
+        states = row["results"].values()
+        issue = next((v for v in ("failed", "incomplete", "stale", "missing") if v in states), "")
+        waiting = (row.get("delivery") or {}).get("state") == "unconfirmed"
+        execution = row.get("execution", {}).get("state")
+        if execution in ("changes", "failed", "interrupted", "stale"):
+            issue = execution
+        elif execution == "running" and issue in ("missing", "incomplete"):
+            issue = ""
+        row["attention"] = reason or issue or ("unconfirmed" if waiting else "setup" if row["blocked"] else None)
+        rows.append(row)
+    return sorted(rows, key=lambda r: (r["project"].casefold(), r["session"], r["tab"]))
+
+
+def safe_line(value):
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
+def safe_lines(lines):
+    return "\n".join(map(safe_line, lines))
+
+
+def board(args):
+    if args.json or args.once or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        rows = [r for r in board_rows(args) if not args.attention or r["attention"]]
+        if args.json:
+            private = {"configured", "recipe", "execution_detail", "adapters"}
+            print(json.dumps([{k: v for k, v in row.items() if k not in private} for row in rows]))
+            return
+        for row in rows:
+            run = "{step} · {state}  ".format(**row["execution"]) if "execution" in row else ""
+            print(safe_line("{project}  {tab} {branch}  {tool} {agent}  {goal}  ".format(**row) + run
+                            + (row["attention"] or "·")))
+        if not rows:
+            print("No matching workspaces." if args.attention else "No open grids. Run dev grid in a repository.")
+        return
+    try:
+        import curses
+    except ImportError as exc:
+        raise ValueError("Interactive mode needs Python curses. Try dev board --once.") from exc
+    try:
+        chosen = curses.wrapper(board_ui, args)
+    except KeyboardInterrupt:
+        return 130
+    except curses.error as exc:
+        raise ValueError("Cannot open the terminal. Try dev board --once.") from exc
+    if chosen:
+        # Use stable session and window IDs even after a renumber. A popup
+        # belongs to a transient client. Move the original client instead.
+        client = os.environ.get("DEV_BOARD_CLIENT")
+        target = chosen["session"] + ":" + chosen["window"]
+        if client or os.environ.get("TMUX"):
+            opts = ["-c", client] if client else []
+            return subprocess.call(["tmux", "switch-client", *opts, "-t", target])
+        return subprocess.call(["tmux", "attach-session", "-t", target])
+
+
+
+def task_diff(row):
+    # Compare against the task's starting commit, including subsequent commits.
+    # Only tracked files have a patch. Untracked files are listed by name.
+    base = row.get("base") or row["head"]
+    if not re.fullmatch("[0-9a-f]{40,64}", base):
+        return "No baseline commit available."
+    lines = ["Changes since " + base[:10] + (" · task start" if row.get("base") else " · HEAD")]
+    for command in (["ls-files", "--others", "--exclude-standard", "--directory"],
+                    ["diff", "--no-ext-diff", "--no-textconv", "--no-color", base, "--"]):
+        with subprocess.Popen(["git", "--no-optional-locks", *command], cwd=row["path"],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+            output = process.stdout.read(256 * 1024 + 1)
+            clipped = len(output) > 256 * 1024
+            if clipped:
+                process.kill()
+            content = output[:256 * 1024].decode("utf-8", "replace").splitlines()
+            if process.wait() and not clipped:
+                return "Cannot read changes. " + " ".join(content[:2])
+            lines.extend(("? " if command[0] == "ls-files" else "") + line for line in content)
+            if clipped:
+                lines.append("… truncated at 256 KiB. Open the worktree for the full diff.")
+    return "\n".join(lines) if len(lines) > 1 else "No changes since " + base[:10]
+
+
+def board_command(row, *args):
+    env = dict(os.environ, DEV_GRID=row["repo"], NO_COLOR="1")
+    if args[:2] == ("agent", "start"):
+        env["DEV_FACTORY_EXPECT"] = json.dumps([row["task"], row["branch"], row["head"], row["path"]])
+    proc = subprocess.run([*CLI, *args], cwd=row["path"], env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    return re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout).strip()
+
+
+def board_ui(screen, args):
+    import curses as c
+    import textwrap
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        c.curs_set(0)
+    except c.error:
+        pass
+    c.set_escdelay(35)
+    screen.timeout(150)
+    bold, muted = c.A_BOLD, c.A_DIM
+    blue, green, amber, red, selected = [bold] * 4 + [c.A_REVERSE]
+    if c.has_colors() and c.COLORS >= 8:
+        try:
+            c.use_default_colors()
+            for i, color in enumerate((c.COLOR_CYAN, c.COLOR_GREEN, c.COLOR_YELLOW, c.COLOR_RED), 1):
+                c.init_pair(i, color, -1)
+            c.init_pair(5, c.COLOR_BLACK, c.COLOR_CYAN)
+            blue, green, amber, red, selected = [c.color_pair(i) | bold for i in range(1, 6)]
+        except c.error:
+            pass
+
+    def put(y, x, text, style=0, limit=None):
+        height, width = screen.getmaxyx()
+        cells = min(width - x - 1, width if limit is None else limit)
+        if cells <= 0 or not 0 <= y < height:
+            return
+        text = safe_line(text)
+        if len(text) > cells:
+            text = text[:cells-1] + "…"
+        try:
+            screen.addstr(y, x, text, style)
+        except c.error:
+            pass  # The terminal may resize between getmaxyx and addstr.
+
+    def prompt(label, choices=""):
+        value = ""
+        while True:
+            y, width = screen.getmaxyx()
+            put(y-1, 0, " " * (width-1), selected)
+            put(y-1, 1, label + " " + value[-max(1, width-len(label)-6):] + ("_" if not choices else ""), selected)
+            screen.refresh()
+            try:
+                ch = screen.get_wch()
+            except c.error:
+                continue
+            if ch in ("\x1b", "\x03"):
+                return None
+            if choices:
+                if isinstance(ch, str) and ch in choices:
+                    return ch
+            elif ch in ("\n", "\r", c.KEY_ENTER):
+                return value.strip()
+            elif ch in ("\b", "\x7f", c.KEY_BACKSPACE):
+                value = value[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                value += ch
+
+    def summary(r):
+        text = [r["goal"] or "No active task", ""]
+        if r.get("owner") == "agent-grid":
+            text += ["Agent Grid owns dispatch · Enter to visit"]
+        if r.get("guarded_merge"):
+            text.append("p check PR · project guard dry run")
+        if r.get("delivery"):
+            text.append("Brief " + r["delivery"]["state"] + " · " + r["delivery"]["tool"])
+        if r.get("execution"):
+            text.append("Automation · {step} · {state}".format(**r["execution"]))
+            text.append(r["execution_detail"])
+        elif r.get("adapters") and r["goal"]:
+            text.append("x run · " + " → checks → ".join(r["adapters"]))
+        if r["goal"]:
+            text += [f"#{r['task']}   {r['kind']} · {r['mode']} · {r['risk']} risk", ""]
+            if r["acceptance"] != r["goal"]:
+                text += ["ACCEPTANCE", r["acceptance"], ""]
+        if r["blocked"]:
+            text += ["SETUP", r["blocked"], ""]
+        text += ["WORKSPACE", r["path"], r["branch"] + " · " + (r["head"][:10] or "unavailable")]
+        if r["ahead"] is not None:
+            text.append(f"+{r['ahead']} / -{r['behind']}  vs  {r['upstream']}")
+        if r["ctx"] is not None:
+            text.append(f"Context {r['ctx']}%")
+        text += ["", "LOCAL CHECKS"]
+        text += [f"{k}   {v}" for k,v in r["results"].items()] or ["No results recorded"]
+        if not r["goal"]:
+            text += ["", "n quick goal · N detailed task · R recent"]
+        return "\n".join(text)
+
+    def draw(rows, index, notice):
+        screen.erase()
+        height, width = screen.getmaxyx()
+        if height < 11 or width < 46:
+            put(1, 1, "Resize to 46 × 11 or larger · q quit", amber)
+            screen.refresh()
+            return 1
+        side = width >= 96
+        left = min(64, width * 46 // 100) if side else width
+        projects = len({r["repo"] for r in all_rows})
+        alerts = sum(bool(r["attention"]) for r in all_rows)
+        working = sum(r["agent"] == "working" for r in all_rows)
+        put(0, 1, "DEV  /  FACTORY", blue)
+        project_count = f"{projects} project" + ("" if projects == 1 else "s")
+        tab_count = f"{len(all_rows)} tab" + ("" if len(all_rows) == 1 else "s")
+        counts = (f"{project_count}   {tab_count}   {working} working   {alerts} flagged"
+                  if width >= 75 else f"{tab_count}   {working} active   ! {alerts}")
+        put(0, 19, counts, bold)
+        put(1, 1, "─" * (width-2), muted)
+        if view == "Recent":
+            lines = [part for line in detail.splitlines()
+                     for part in textwrap.wrap(safe_line(line), width-4, drop_whitespace=False)]
+            capacity = height - 6
+            offset = min(scroll, max(0, len(lines)-capacity))
+            put(2, 1, "RECENT TASKS   ·   last recorded checks", blue)
+            for i, line in enumerate(lines[offset:offset+capacity]):
+                put(3+i, 1, line)
+            put(height-1, 1, "J/K scroll   Esc return   q quit", blue)
+            screen.refresh()
+            return offset, capacity
+        heading = "ATTENTION" if attention else "WORKSPACES"
+        if query:
+            heading += "   /" + query
+        put(2, 1, heading + f"   {index+1 if rows else 0}/{len(rows)}", blue, left-2)
+        bottom = height - 3
+        start = 3
+        if not rows:
+            put(4, 2, "Reading grids…" if loading else ("No matches. Esc resets filters." if all_rows else
+                "No grids open. R recent · dev grid to open a project."), muted)
+        if rows:
+            current = rows[index]
+            end = bottom if side else (start if view != "Summary" else min(bottom-3, 3 + max(2, (height-7)//4*2)))
+            slots = max(0, (end-start)//2)
+            first = max(0, min(index - slots//2, len(rows)-slots))
+            for num, row in enumerate(rows[first:first+slots]):
+                y = start + num*2
+                active = num+first == index
+                title = row["goal"] or ("No task" if row["label"] == row["project"] else row["label"])
+                name = f"{row['project']}  {row['tab']}  {title}"
+                put(y, 1, (("› " if active else "  ") + name).ljust(left-3), selected if active else bold, left-3)
+                change = f" · {row['dirty']} changed" if row["dirty"] else ""
+                state = "ready to start" if row["agent"] == "none" else row["agent"]
+                if row.get("execution"):
+                    state = "{step} · {state}".format(**row["execution"])
+                tag = "! " + row["attention"] + "  " if row["attention"] else ""
+                put(y+1, 3, f"{tag}{row['tool']} · {state} · {row['branch']}{change}",
+                    amber if tag else green if state == "working" else muted, left-5)
+            x = left+2 if side else 1
+            top = 2 if side else end
+            if side:
+                for y in range(2, bottom):
+                    put(y, left, "│", muted)
+            content = summary(current) if view == "Summary" else detail
+            lines = []
+            for line in content.splitlines():
+                lines.extend(textwrap.wrap(safe_line(line), max(8, width-x-2), replace_whitespace=False,
+                                           drop_whitespace=False) or [""])
+            capacity = max(1, bottom-top-1)
+            offset = min(scroll, max(0, len(lines)-capacity))
+            put(top, x, f"{view.upper()}   {current['project']} / {current['branch']}   {offset+1}–{min(offset+capacity,len(lines))}/{len(lines)}", blue)
+            for i, line in enumerate(lines[offset:offset+capacity]):
+                style = 0
+                if line.startswith("+") or line.endswith("   passed"):
+                    style = green
+                elif line.startswith("-") or line.endswith("   failed"):
+                    style = red if view == "Diff" or line.endswith("   failed") else 0
+                elif line.startswith(("@@", "diff --git", "#")) or line.isupper():
+                    style = blue
+                elif i+offset == 0:
+                    style = bold
+                put(top+1+i, x, line, style)
+        else:
+            offset, capacity = 0, 1
+        put(bottom, 1, "─" * (width-2), muted)
+        if side:
+            nav = "j/k move   / filter   ! attention   Enter visit   d diff   b brief   J/K scroll   Esc reset"
+            actions = "n quick   N detailed   s send   r review   x run/resume   h handoff   v check   R recent   ? help   q quit"
+        else:
+            nav = "j/k move  / find  ! focus  Enter go  d diff  b brief" if width >= 58 else "j/k move  / find  Enter go  d diff"
+            actions = "n new  s send  r review  h note  v check  ? help  q quit" if width >= 58 else "n new  s send  r review  ? help  q quit"
+        put(height-2, 1, notice or nav, amber if notice else bold)
+        put(height-1, 1, actions, blue)
+        screen.refresh()
+        return offset, capacity
+
+    def quick_task(row):
+        if row["blocked"]:
+            return row["blocked"]
+        goal = prompt("Goal (include the expected result)")
+        if not goal:
+            return ""
+        mode = row["default_mode"]
+        send = row["owner"] == "local" and row["agent"] in ("none", "idle", "dead")
+        label = ("s send to " + row["tool"] + " · " if send else "") + "l local · Esc cancel"
+        choice = prompt(f"{label}   {mode} · high · {row['project']}/{row['branch']}", "sl" if send else "l")
+        if not choice or (row["goal"] and prompt("Archive current task? y/n", "yn") != "y"):
+            return ""
+        latest = find_current(row)
+        if not latest or any(latest.get(k) != row.get(k) for k in ("agent", "tool", "owner", "default_mode")):
+            return "Workspace or agent changed. Refresh and try again."
+        result = board_command(row, "factory", "begin", "--mode", mode,
+                               *(["--new"] if row["goal"] else []), "--", goal)
+        if choice == "l" or not result.startswith("Task "):
+            return result
+        task_id = int(result.split()[1])
+        selected = find_current(dict(row, task=task_id))
+        if not selected or selected["goal"] != goal or selected["agent"] != row["agent"] or selected["tool"] != row["tool"]:
+            return "Workspace changed. Nothing sent."
+        return board_command(selected, "agent", "start", row["path"], "--factory", "--cmd", row["tool"])
+
+    def new_task(row):
+        kind = prompt("1 bug  2 feature  3 refactor  4 perf  5 investigate", "12345")
+        if not kind:
+            return ""
+        name = ("bug", "feature", "refactor", "performance", "investigate")[int(kind)-1]
+        goal = prompt("Goal")
+        accept = goal and prompt("Acceptance")
+        if not accept:
+            return ""
+        mode = "r" if name == "investigate" else prompt("b build   c coach   t teach   r review", "bctr")
+        risk = mode and prompt("l low risk   m medium   h high", "lmh")
+        if not risk or (row["goal"] and prompt("Archive current task? y/n", "yn") != "y"):
+            return ""
+        if not find_current(row):
+            return "The selected task changed. Check the workspace and retry."
+        return board_command(row, "factory", "begin", goal, "--kind", name, "--accept", accept,
+                             "--mode", dict(b="build", c="coach", t="teach", r="review")[mode],
+                             "--risk", dict(l="low", m="medium", h="high")[risk],
+                             *(["--new"] if row["goal"] else []))
+
+    def dispatch(row, review):
+        if row.get("execution"):
+            return "Already scheduled. Use x to continue or inspect factory status."
+        if row.get("owner") == "agent-grid":
+            return "Agent Grid owns this work. Enter to visit or b to inspect the brief."
+        if not row["goal"]:
+            return "Create a task with n first."
+        if row["agent"] not in ("idle", "dead", "none"):
+            return "Agent not idle. Open the workspace to check its screen."
+        tool = row["tool"]
+        if row["agent"] != "idle":
+            key = prompt("0 current   1 Claude   2 Codex   3 Kimi   4 agy", "01234")
+            if not key:
+                return ""
+            tool = (tool, "claude", "codex", "kimi", "agy")[int(key)]
+        mode = "review" if review else row["mode"]
+        if prompt(f"Send {mode} #{row['task']} to {tool}? y/n   {row['project']}/{row['branch']}", "yn") != "y":
+            return ""
+        latest = find_current(row)
+        if not latest or latest["agent"] != row["agent"] or latest["tool"] != row["tool"]:
+            return "Workspace or agent changed. Refresh and try again."
+        return board_command(row, "agent", "start", row["path"], "--factory", "--cmd", tool,
+                             *(["--review"] if review else []))
+
+    def find_current(row):
+        fields = ("window", "session", "path", "branch", "head", "task")
+        return next((other for other in board_rows(args, row)
+                     if all(row.get(k) == other.get(k) for k in fields)), None)
+
+    def verify(row):
+        if not row["goal"] or not row["configured"]:
+            return "Define a task and named checks in the local factory profile first."
+        names = list(row["configured"])
+        choice = prompt("Check (" + ", ".join(names) + ")")
+        if not choice:
+            return ""
+        if choice not in names:
+            return "Unknown check."
+        if prompt(f"Run {choice} in {row['project']}/{row['branch']}? y/n", "yn") != "y":
+            return ""
+        latest = find_current(row)
+        if not latest or row["configured"] != latest["configured"]:
+            return "Workspace or checks changed. Try again."
+        return foreground(row, ["check", choice], choice)
+
+    def automate(row):
+        if not row.get("adapters") or row.get("mode") != "build":
+            return "Configure automation in the local profile and begin a build task first."
+        event = row.get("execution", {})
+        if event and event["state"] != "ready":
+            return "Inspect dev factory status. Resolve any issues before retrying from the CLI."
+        action = "resume" if event else "run"
+        plan = " → checks → ".join(row["adapters"])
+        if prompt(f"Confirm {action} #{row['task']} · {row['branch']} · {plan}? y/n", "yn") != "y":
+            return ""
+        if not find_current(row):
+            return "Workspace changed. Refresh the board."
+        expected = [row["task"], row["branch"], row["head"], row["path"], row["recipe"], event.get("id")]
+        return foreground(row, [action], action, dict(os.environ, DEV_FACTORY_RUN_EXPECT=json.dumps(expected)))
+
+    def foreground(row, command, label, env=None):
+        c.def_prog_mode()
+        c.endwin()
+        try:
+            code = subprocess.call([*CLI, "factory", *command], cwd=row["path"], env=env)
+            input("Press Enter to return to the board ")
+            return f"{label} exited {code}"
+        except KeyboardInterrupt:
+            return "Interrupted. Inspect the workspace."
+        finally:
+            c.reset_prog_mode()
+            screen.clearok(True)
+
+    def read_key():
+        try:
+            return screen.get_wch()
+        except c.error:
+            return None
+
+    all_rows, selected_id, query = [], None, ""
+    view, detail, scroll = "Summary", "", 0
+    attention, notice, next_read = args.attention, "", 0
+    pool = ThreadPoolExecutor(max_workers=1)
+    pending = None
+    try:
+        while True:
+            if pending and pending.done():
+                try:
+                    snapshot_rows = pending.result()
+                    if view == "Summary":
+                        all_rows = snapshot_rows
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    notice = str(exc)
+                pending = None
+                next_read = time.monotonic() + 5
+            if pending is None and time.monotonic() >= next_read and view == "Summary":
+                pending = pool.submit(board_rows, args)
+            loading = pending is not None
+            rows = [r for r in all_rows if (not attention or r["attention"]) and
+                    query.casefold() in " ".join(str(r.get(k,"")) for k in
+                    ("project", "branch", "label", "tool", "agent", "goal", "kind", "attention")).casefold()]
+            index = next((i for i,r in enumerate(rows) if r["window"] == selected_id), 0)
+            row = rows[index] if rows else None
+            if (row and row["window"]) != selected_id:
+                selected_id, view, scroll = row and row["window"], "Summary", 0
+            screen.timeout(150 if loading else 500)
+            position = draw(rows, index, notice)
+            key = read_key()
+            if key is None or key == c.KEY_RESIZE:
+                continue
+            notice = ""
+            if key in ("q", "\x03"):
+                break
+            if key in (c.KEY_NPAGE, c.KEY_PPAGE, "J", "K"):
+                if isinstance(position, tuple):
+                    offset, size = position
+                    scroll = max(0, offset + {c.KEY_NPAGE: size, c.KEY_PPAGE: -size, "J": 1, "K": -1}[key])
+                continue
+            if view == "Recent":
+                if key in ("R", "\x1b"):
+                    view, scroll = "Summary", 0
+                continue
+            if key == "R":
+                detail = recent_text(recent_tasks())
+                view, scroll = "Recent", 0
+                continue
+            if key == "/":
+                value = prompt("Filter")
+                if value is not None:
+                    query = value
+            elif key == "!":
+                attention = not attention
+            elif key == "\x1b":
+                query, attention = "", False
+            elif key == "?":
+                if view != "Help" and row:
+                    detail = """NAVIGATE
+j/k or arrows    Select a workspace
+g/G              First or last
+/                Filter by project, task, branch or tool
+!                Only workspaces needing attention
+Enter            Visit this tmux workspace
+Space            Reload all projects
+Esc              Clear filters and return to summary
+
+INSPECT
+d                Diff since task start, otherwise HEAD
+b                Compact task brief
+R                Recent tasks including closed grids
+p                Inspect PR via opt-in project guard
++                Add a local goal to the queue
+t                View queue, press t again to take a goal
+J/K or PgDn/Up   Scroll the right pane
+
+ACT
+n                One goal, then s send or l local only
+N                Detailed task with playbook and risk
+s                Send its brief to an agent
+r                Request read-only review
+x                Confirm a local build, checks and fresh review, or resume
+h                Record a handoff
+v                Run a configured check
+q                Quit"""
+                    view, scroll = "Help", 0
+                    continue
+            elif row:
+                try:
+                    if key in ("j", "k", c.KEY_DOWN, c.KEY_UP, "g", "G"):
+                        index = 0 if key == "g" else len(rows)-1 if key == "G" else max(0, min(
+                            len(rows)-1, index + (1 if key in ("j", c.KEY_DOWN) else -1)))
+                        selected_id = rows[index]["window"]
+                    elif key in ("d", "b"):
+                        new_view = "Diff" if key == "d" else "Brief"
+                        if new_view != view:
+                            detail = task_diff(row) if key == "d" else board_command(row, "factory", "brief")
+                            view, scroll = new_view, 0
+                            continue
+                    elif key in ("\n", "\r", c.KEY_ENTER):
+                        if not find_current(row):
+                            notice = "Workspace changed. Select again."
+                        else:
+                            return row
+                    elif key == "p":
+                        if not row.get("guarded_merge"):
+                            notice = "Enable guarded_merge in a trusted local profile first."
+                        else:
+                            pr = prompt("PR number")
+                            if pr and re.fullmatch("[1-9][0-9]*", pr) and prompt(
+                                    f"Run bin/guarded-merge {pr} --dry-run in {row['project']}? y/n", "yn") == "y":
+                                if find_current(row):
+                                    detail = board_command(row, "factory", "gate", pr)
+                                    view, scroll = "PR guard", 0
+                                    continue
+                                notice = "Workspace changed. Retry."
+                    elif key in ("+", "t"):
+                        if row.get("owner") == "agent-grid" or row.get("harness"):
+                            notice = "Use the existing Agent Grid or Harness queue."
+                        elif key == "t" and view != "Queue":
+                            detail = board_command(row, "factory", "queue")
+                            view, scroll = "Queue", 0
+                            continue
+                        else:
+                            value = prompt("Goal to queue" if key == "+" else "Take goal number")
+                            if value and find_current(row):
+                                if key == "+":
+                                    notice = board_command(row, "factory", "queue", "--", value)
+                                elif value.isdecimal():
+                                    notice = board_command(row, "factory", "take", value)
+                    elif key == "n":
+                        notice = quick_task(row)
+                    elif key == "N":
+                        notice = new_task(row)
+                    elif key == "h":
+                        note = row["goal"] and prompt("Handoff")
+                        if note:
+                            notice = (board_command(row, "factory", "handoff", note) if find_current(row)
+                                      else "The task changed. Check the workspace and retry.")
+                        elif not row["goal"]:
+                            notice = "Create a task with n first."
+                    elif key in ("s", "r"):
+                        notice = dispatch(row, key == "r")
+                    elif key == "v":
+                        notice = verify(row)
+                    elif key == "x":
+                        notice = automate(row)
+                    elif key != " ":
+                        continue
+                    if key in ("n", "N", "+", "t", "s", "r", "h", "v", "x", " "):
+                        # Never display a success message with the old selection
+                        # or let a poll started before the action undo this refresh.
+                        if pending:
+                            pending.cancel()
+                            pending = None
+                        all_rows = board_rows(args)
+                        next_read = time.monotonic() + 5
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    notice = str(exc)
+            view, scroll = "Summary", 0
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def main():
+    if sys.version_info < (3, 9):
+        raise ValueError("Python 3.9 or later is required.")
+    p = parser()
+    if len(sys.argv) == 1:
+        p.print_help()
+        return
+    # Private bridge used by agent start after resolving the tmux workspace.
+    request = sys.argv[2:] if sys.argv[1] == "__deliver" else None
+    if request is not None and len(request) < 5:
+        raise ValueError("Missing delivery target.")
+    args = p.parse_args(["brief"] + (["--review"] if request[3] == "1" else [])) if request else p.parse_args()
+    action = args.action
+    if action == "board":
+        return board(args)
+    if action == "recent":
+        items = recent_tasks()
+        print(json.dumps(items) if args.json else recent_text(items))
+        return
+    root = Path(git("rev-parse", "--show-toplevel")).resolve()
+    if action in ("run", "resume"):
+        args.lane = [p.resolve() for p in args.lane]
+    os.chdir(root)
+    common = Path(git("rev-parse", "--git-common-dir")).resolve()
+    linked = Path(git("rev-parse", "--git-dir")).resolve() != common
+    original_mask = os.umask(0o077)
+    context = project(args, root, common, linked)
+    if context is None:
+        return
+    settings, guidance, missing = context
+    if action == "gate":
+        if not settings["guarded_merge"]:
+            raise ValueError("Set guarded_merge to true in the trusted local profile first.")
+        if args.pr < 1:
+            raise ValueError("Expected a positive PR number.")
+        # Never run the PR branch's copy or reimplement its CI/RCL decisions.
+        primary = common.parent
+        guard = primary / "bin/guarded-merge"
+        if common.name != ".git" or not guard.is_file() or guard.resolve() != guard:
+            raise ValueError("Expected bin/guarded-merge in the primary checkout.")
+        return subprocess.call([str(guard), str(args.pr), "--dry-run"], cwd=primary, umask=original_mask)
+    if request and settings["owner"] == "agent-grid":
+        raise ValueError("Agent Grid owns this workspace. Use the existing controller. No brief sent.")
+    if action in ("queue", "take") and (settings["owner"] == "agent-grid" or settings["harness"]):
+        raise ValueError("Use the existing Agent Grid or Harness queue. No local assignment created.")
+    starting = action in ("begin", "take")
+    if starting:
+        args.mode = "review" if args.kind == "investigate" else args.mode or settings["mode"]
+
+    def require_workspace():
+        if settings["linked_only"] and not linked:
+            raise ValueError("Use a provisioned linked worktree for builds and checks.")
+        if missing:
+            raise ValueError("Missing required files: " + ", ".join(missing))
+
+    if action == "check" or (starting and args.mode != "review"):
+        require_workspace()
+    directory = state_directory(common)
+    read_only = action in ("status", "timeline", "history", "retro", "lessons", "brief") or (
+        action == "practice" and not args.grade) or (
+        action == "queue" and not args.goals and not args.stdin and args.drop is None)
+    guard = workspace_lock(directory, str(root)) if starting or request or action == "check" else nullcontext()
+    with guard, database(directory, read_only and not request) as db:
+        if action in ("run", "resume"):
+            return schedule(args, db, directory, common, root, original_mask)
+        if action == "queue":
+            return queue_goals(db, args)
+        if action in ("lessons", "practice", "promote", "retire"):
+            return learning(db, args)
+        if action == "retro":
+            return retrospective(db, args)
+        branch = branch_name()
+        workspace = str(root)
+        if action == "history":
+            for row in db.execute("SELECT id,branch,goal FROM tasks WHERE workspace=? ORDER BY id DESC", (workspace,)):
+                print(f"#{row[0]}  {row[1]}  {row[2]}")
+            return
+        if starting:
+            db.execute("BEGIN IMMEDIATE")
+            if action == "take":
+                item = db.execute("SELECT goal FROM queue WHERE id=?", (args.id,)).fetchone()
+                if not item:
+                    raise ValueError("No such queued goal.")
+                args.goal = item[0]
+                db.execute("DELETE FROM queue WHERE id=?", (args.id,))
+            if args.accept is None:
+                args.accept = args.goal
+        task = db.execute("SELECT * FROM tasks WHERE workspace=? AND branch=? ORDER BY id DESC LIMIT 1",
+                          (workspace, branch)).fetchone()
+        if starting:
+            if task and not args.new:
+                raise ValueError("Task already active. Use --new to archive it and start another.")
+            if not args.goal.strip() or not args.accept.strip():
+                raise ValueError("Goal and acceptance must be nonempty.")
+            record = db.execute("INSERT INTO tasks(workspace,branch,goal,acceptance,mode,risk,base,kind) VALUES(?,?,?,?,?,?,?,?)",
+                                (workspace, branch, args.goal, args.accept, args.mode, args.risk, git("rev-parse", "HEAD"), args.kind))
+            print(f"Task {record.lastrowid} · {args.mode} · {args.goal}")
+            return
+        if action == "brief" and args.task is not None:
+            task = db.execute("SELECT * FROM tasks WHERE workspace=? AND branch=? AND id=?",
+                              (workspace, branch, args.task)).fetchone()
+        if not task:
+            if action == "status":
+                print('{"task": null}' if args.json else "No active task.")
+                return
+            raise ValueError("No matching task on this branch. Use dev factory begin.")
+        if action == "timeline":
+            events = []
+            if last_step(db, task["id"]):
+                events = [dict(r) for r in db.execute("SELECT * FROM execution WHERE task=? ORDER BY id", (task["id"],))]
+            if args.json:
+                print(json.dumps(events))
+            else:
+                for event in events:
+                    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event["recorded"]))
+                    print(when, safe_line("{step} · {state} {runner} {detail}".format(**event)).strip())
+            return
+        if action == "handoff":
+            if not args.note.strip():
+                raise ValueError("Write a handoff note.")
+            db.execute("INSERT INTO notes VALUES(?,?)", (task["id"], args.note))
+            print(f"Handoff saved for task {task['id']}.")
+            return
+        if action == "learn":
+            if not args.lesson.strip() or not args.exercise.strip():
+                raise ValueError("Both a lesson and a practice question are required.")
+            record = db.execute("INSERT INTO lessons(task,lesson,exercise) VALUES(?,?,?)",
+                                (task["id"], args.lesson, args.exercise))
+            print(f"Candidate lesson {record.lastrowid}. Review before promoting.")
+            return
+        if action == "check":
+            return run_check(db, args, task, settings["checks"], original_mask)
+        report = evidence(db, task, settings["checks"])
+        if action == "status":
+            report["execution"] = execution_status(db, task, settings)
+            if args.json:
+                print(json.dumps(report))
+            else:
+                print(f"#{task['id']}  {task['mode']}  {task['goal']}")
+                print(branch, report["head"][:10], "dirty" if report["dirty"] else "clean")
+                if report["execution"]:
+                    print(safe_line("Automation {step} · {state} {detail}".format(**report["execution"])))
+                if report["delivery"]:
+                    print("Brief", report["delivery"]["state"], "·", report["delivery"]["tool"])
+                for name, result in report["results"].items():
+                    print(f"  {name}  {result}")
+                if report["handoffs"]:
+                    print(report["handoffs"][-1])
+            return
+        if task["mode"] != "review" and not args.review:
+            require_workspace()
+        task = {"kind": "general", **dict(task)}
+        complete = render(db, task, report, guidance, settings, args.review, True)
+        text = complete
+        if not args.full:
+            compact = render(db, task, report, guidance, settings, args.review)
+            if len(compact.encode()) < len(complete.encode()):
+                text = compact
+        if request:
+            if last_step(db, task["id"]):
+                raise ValueError("Task already scheduled. Inspect factory status before starting another task.")
+            expected = os.environ.pop("DEV_FACTORY_EXPECT", "")
+            if expected and json.loads(expected) != [task["id"], branch, report["head"], workspace]:
+                raise ValueError("Task or workspace changed after confirmation. No brief sent.")
+            return deliver(db, directory, task, report["head"], text, request, original_mask)
+        if args.stats:
+            print(json.dumps(dict(bytes=len(text.encode())+1, full_bytes=len(complete.encode())+1,
+                                  omitted_checks=0 if text == complete else len(report["checks"])-len({r["name"] for r in report["checks"]}),
+                                  omitted_handoffs=0 if text == complete else max(0, len(report["handoffs"])-1))))
+            return
+        if args.save:
+            print(save_brief(directory, text))
+        else:
+            print(text)
+
+
+try:
+    sys.exit(main())
+except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+    sys.exit(f"dev factory: {exc}")
+DEV_FACTORY_PY
+}
+
 # Dev session manager
 # Usage: dev <command> [args]
 dev() {
@@ -1711,8 +3592,11 @@ dev() {
             echo -e "  ${BLUE}dev${NC}                In a git repo: same as dev grid"
             echo -e "  ${BLUE}dev config list${NC}    Settings, and where each comes from"
             echo -e "  ${BLUE}dev config set <k> <v>${NC}  Change a setting (also: get <k>, unset <k>, path)"
+            echo -e "  ${BLUE}dev board${NC}          All open grids, task diffs and checks (--attention --once --json)"
+            echo -e "  ${BLUE}dev factory${NC}        Queue, run, resume, briefs, checks and practice (factory --help)"
             echo -e "  ${BLUE}dev agent status${NC}   Each tab's agent (working, idle, waiting, dead) and conversation (--json)"
-            echo -e "  ${BLUE}dev agent start <t>${NC} Start tab t's agent (the one prefix a opens); --cmd <tool>, -- <flags>"
+            echo -e "                     --lanes shows tool, HEAD and tracking counts; --attention filters actionable tabs"
+            echo -e "  ${BLUE}dev agent start <t>${NC} Start tab t's agent (--cmd <tool>, --factory [--review] [--resend], -- <flags>)"
             echo -e "  ${BLUE}dev agent send <t>${NC}  Brief tab t's agent and confirm it arrived (never into an open question)"
             echo -e "  ${BLUE}dev agent watch${NC}    One line per agent change (--notify --json --for <s>)"
             echo -e "  ${BLUE}dev agent reset <t>${NC} Tab t's next agent starts a new conversation, flags cleared (--cmd <tool> --force)"
@@ -1728,7 +3612,7 @@ dev() {
             echo -e "  ${BLUE}dev grid close <t>${NC}  Close tab t and its popups; keep its worktree"
             echo -e "  ${BLUE}dev grid remove <t>${NC} Delete tab t's worktree, close the tab (asks first)"
             echo -e "  ${BLUE}dev grid sync${NC}      Add tabs for new worktrees (--dry-run)"
-            echo -e "  ${BLUE}dev grid prune${NC}     Remove tabs of removed worktrees (--dry-run)"
+            echo -e "  ${BLUE}dev grid prune${NC}     Remove tabs of removed worktrees (--dry-run, --force)"
             echo -e "  ${BLUE}dev grid kill${NC}      Close the grid and its popups (--fresh --force --dry-run)"
             echo -e "  ${BLUE}dev reload${NC}         Reload popup keybindings"
             echo -e "  ${BLUE}dev help${NC}           Show this help"
@@ -1757,7 +3641,7 @@ dev() {
             for setting label in key_agent "AI assistant ($(_dev_cfg ai_cmd))" \
                     key_agent_switch "Switch this tab's AI tool (${(j: / :)_DEV_AI_TOOLS})" key_kb "Kanban board (kb)" \
                     key_git "Git UI (lazygit)" key_term "Terminal (shell)" key_new "New branch as a grid tab" \
-                    key_coordinator "Grid coordinator agent" key_overview "Dashboard: every tab, its agent's state" \
+                    key_coordinator "Grid coordinator agent" key_overview "Dashboard: every tab, its agent's state" key_factory "Factory board across projects" \
                     key_remove "Remove this tab's worktree (asks first)" \
                     key_close "Close this tab, keep its worktree"; do
                 k="$(_dev_cfg "$setting")"
@@ -1887,8 +3771,8 @@ dev() {
             case "$2" in
                 ""|--*) shift; _dev_grid_build "$@" ;;
                 status) _dev_grid_status ;;
-                sync) _dev_grid_sync "$3" ;;
-                prune) _dev_grid_prune "$3" ;;
+                sync) shift 2; _dev_grid_sync "$@" ;;
+                prune) shift 2; _dev_grid_prune "$@" ;;
                 kill) shift 2; _dev_grid_kill "$@" ;;
                 close|remove)
                     local grid_fn="_dev_grid_$2"
@@ -1908,6 +3792,16 @@ dev() {
             esac
             ;;
 
+        board)
+            shift
+            _dev_factory board "$@"
+            ;;
+
+        factory)
+            shift
+            _dev_factory "$@"
+            ;;
+
         config)
             _dev_config "$2" "$3" "$4"
             ;;
@@ -1923,7 +3817,7 @@ dev() {
                 resume) shift 2; _dev_agent_resume "$@" ;;
                 switch) shift 2; _dev_agent_switch "$@" ;;
                 send) shift 2; _dev_agent_send "$@" ;;
-                status) _dev_agent_status "$3" ;;
+                status) shift 2; _dev_agent_status "$@" ;;
                 watch) shift 2; _dev_agent_watch "$@" ;;
                 overview|dashboard)
                     local here="${TMUX_PANE:-$(tmux display-message -p '#{pane_id}' 2>/dev/null)}"
@@ -1947,6 +3841,18 @@ dev() {
             _dev_dashboard "$2" "$3" || true
             ;;
 
+        __board)
+            local -x DEV_BOARD_CLIENT="$2"
+            _dev_factory board
+            ;;
+        __board_rows) _dev_board_rows "$2" "$3" ;;
+        __factory_start)
+            local factory_window="$2" factory_stamp="$3" factory_branch="$4" factory_head="$5" factory_typing=0
+            shift 5
+            _dev_agent_start "$@" && return 0
+            (( factory_typing )) && return 1
+            return 76
+            ;;
         __dialog) shift; _dev_dialog "$@" ;;
 
         # A popup key pressed inside another dev popup, and what opens after.
@@ -2564,13 +4470,13 @@ _dev_bind_popup() {
 # installed lazygit or a changed setting changes it and rebinds.
 # Bump when what a key runs or how it looks changes, so a running tmux server
 # picks the change up on the next shell, not only after `dev reload`.
-_DEV_BINDINGS_REV=11
+_DEV_BINDINGS_REV=12
 
 _dev_binding_signature() {
     local key parts="${DEV_VERSION}|${_DEV_BINDINGS_REV}|${DEV_SCRIPT}|${SHELL}"
     _dev_has_command kb && parts+="|kb"
     _dev_has_command lazygit && parts+="|lazygit"
-    for key in "${_DEV_AGENT_SETTINGS[@]}" key_agent key_agent_switch key_term key_kb key_git key_new key_coordinator key_overview key_remove key_close; do
+    for key in "${_DEV_AGENT_SETTINGS[@]}" key_agent key_agent_switch key_term key_kb key_git key_new key_coordinator key_overview key_factory key_remove key_close; do
         parts+="|$(_dev_cfg "$key")"
     done
     print -r -- "$parts"
@@ -2604,6 +4510,7 @@ _dev_setup_popup_keybindings() {
         key_git "$(_dev_cfg key_git)"
         key_coordinator "$(_dev_cfg key_coordinator)"
         key_overview "$(_dev_cfg key_overview)"
+        key_factory "$(_dev_cfg key_factory)"
         key_remove "$(_dev_cfg key_remove)"
         key_close "$(_dev_cfg key_close)"
     )
@@ -2620,7 +4527,7 @@ _dev_setup_popup_keybindings() {
         [[ " ${(v)wanted} " == *" ${bound} "* ]] || tmux unbind-key -T prefix "$bound"
     done
 
-    for name in key_term key_agent key_agent_switch key_new key_kb key_git key_coordinator key_overview key_remove key_close; do
+    for name in key_term key_agent key_agent_switch key_new key_kb key_git key_coordinator key_overview key_factory key_remove key_close; do
         if [[ "$seen" == *" ${wanted[$name]} "* ]]; then
             echo -e "${RED}Error: prefix ${wanted[$name]} is configured for two actions; ${name} is not bound${NC}" >&2
             wanted[$name]=""
@@ -2652,6 +4559,8 @@ _dev_setup_popup_keybindings() {
         run-shell "zsh ${(qq)DEV_SCRIPT} __dialog '#{client_name}' '#{pane_id}' 'Remove this tab' 90% zsh ${(qq)DEV_SCRIPT} grid remove --pane '#{pane_id}'"
     [[ -n "${wanted[key_close]}" ]] && _dev_bind_key "${wanted[key_close]}" "Close this tab" \
         run-shell "zsh ${(qq)DEV_SCRIPT} __dialog '#{client_name}' '#{pane_id}' 'Close this tab' 90% zsh ${(qq)DEV_SCRIPT} grid close --pane '#{pane_id}'"
+    [[ -n "${wanted[key_factory]}" ]] && _dev_bind_key "${wanted[key_factory]}" "Factory board" \
+        run-shell "zsh ${(qq)DEV_SCRIPT} __dialog '#{client_name}' '#{pane_id}' factory 95% zsh ${(qq)DEV_SCRIPT} __board '#{client_name}'"
     [[ -n "${wanted[key_overview]}" ]] && _dev_bind_key "${wanted[key_overview]}" "Dashboard" \
         run-shell "zsh ${(qq)DEV_SCRIPT} __dialog '#{client_name}' '#{pane_id}' dashboard 95% zsh ${(qq)DEV_SCRIPT} __dashboard '#{pane_id}' '#{client_name}'"
     if [[ -n "${wanted[key_git]}" ]] && _dev_has_command lazygit; then
@@ -2844,10 +4753,13 @@ _dev_agent_session_of() {
 }
 
 _dev_agent_start() {
-    local ws="" brief="" cmd=""
+    local ws="" brief="" cmd="" factory=0 review=0 resend=0
     local -a extra
     while (( $# )); do
         case "$1" in
+            --factory) factory=1; shift ;;
+            --resend) resend=1; shift ;;
+            --review) review=1; shift ;;
             --brief) _dev_need_value "$1" $# || return 1; brief="$2"; shift 2 ;;
             --cmd) _dev_need_value "$1" $# || return 1; cmd="$2"; shift 2 ;;
             --) shift; extra=("$@"); break ;;
@@ -2863,8 +4775,8 @@ _dev_agent_start() {
                 ;;
         esac
     done
-    if [[ -z "$ws" ]]; then
-        echo -e "${RED}Usage: dev agent start <tab|label|path> [--cmd <tool>] [--brief <file>] [-- <agent flags>]${NC}"
+    if [[ -z "$ws" || ( $factory == 1 && -n "$brief" ) || ( $factory == 0 && ( $review == 1 || $resend == 1 ) ) ]]; then
+        echo -e "${RED}Usage: dev agent start <tab|label|path> [--cmd <tool>] [--brief <file> | --factory [--review] [--resend]] [-- <agent flags>]${NC}"
         return 1
     fi
     if [[ -n "$cmd" ]]; then
@@ -2881,10 +4793,24 @@ _dev_agent_start() {
     local ws_id="$(tmux show-options -w -t "$target" -qv @dev_ws_id)"
     local running="$(_dev_agent_session_of "$ws_id")"
     local current="$(_dev_agent_tool "$target" "$running")"
+    if [[ -n "$factory_window" && ( "$factory_stamp" != "$ws_id" || "$factory_window" != "$(tmux display-message -p -t "$target" '#{window_id}')" ) ]]; then
+        print -u2 -- "Workspace changed. No brief sent."
+        return 1
+    fi
     # Never change the label or send a brief to a different running tool.
     if [[ -n "$running" && -n "$cmd" && "$cmd" != "$current" ]]; then
         echo -e "${RED}Error: tab ${index} already runs ${current}. Use 'dev agent switch ${index} ${cmd}' first${NC}"
         return 1
+    fi
+    if (( factory )); then
+        local workspace="$(_dev_text_get -w -t "$target" @dev_workspace)"
+        local window="$(tmux display-message -p -t "$target" '#{window_id}')"
+        if [[ ! -d "$workspace" || -z "$window" || -z "$ws_id" ]]; then
+            print -u2 -- "No workspace for tab ${index}"
+            return 1
+        fi
+        (cd -- "$workspace" && _dev_factory __deliver "$window" "$ws_id" "${cmd:-$current}" "$review" "$resend" "${extra[@]}")
+        return $?
     fi
     [[ -n "$cmd" ]] && tmux set-option -w -t "$target" @dev_ai_cmd "$cmd"
     # Remember which tool owns these flags, even if the global default changes.
@@ -2924,7 +4850,7 @@ _dev_agent_start() {
     # question unseen; once drawn, send refuses a waiting agent. Another
     # tool's screen is never read, so it is sent after the wait regardless.
     for i in {1..25}; do
-        [[ "$(tmux capture-pane -p -t "=${running}:" 2>/dev/null | _dev_agent_screen_state)" != unknown ]] && break
+        [[ "$(_dev_agent_capture "$running" | _dev_agent_screen_state)" != unknown ]] && break
         sleep 0.2
     done
     _dev_agent_send "$index" --file "$brief"
@@ -3213,7 +5139,7 @@ _dev_agent_switch() {
     fi
 
     if [[ -n "$running" && "$choice" != "$cur" ]]; then
-        local doing="$(_dev_agent_doing "$(tmux capture-pane -p -t "=${running}:" 2>/dev/null | _dev_agent_screen_state)")"
+        local doing="$(_dev_agent_doing "$(_dev_agent_capture "$running" | _dev_agent_screen_state)")"
         if [[ -n "$doing" && ! $force -eq 1 ]]; then
             if [[ ! -t 0 ]]; then
                 echo -e "${RED}Error: the agent for tab ${index} ${doing}; pass --force to stop it${NC}"
@@ -3325,9 +5251,8 @@ _dev_agent_send() {
     fi
     # Inspect the same pane that will receive the keys, even if a different
     # pane is active. Never fall back to a shell if the recorded pane died.
-    local pane="$(tmux show-options -t "=${session}:" -qv @dev_agent_pane)"
-    [[ -n "$pane" ]] || pane="$(tmux display-message -p -t "=${session}:" '#{pane_id}')"
-    if [[ -z "$pane" || "$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null)" != "$session" ]]; then
+    local pane
+    if ! pane="$(_dev_agent_pane "$session")"; then
         echo -e "${RED}Error: the agent pane for tab ${index} is gone${NC}"
         return 1
     fi
@@ -3335,6 +5260,16 @@ _dev_agent_send() {
     # would pick option 2, and Enter on a trust dialog can pick "No, exit".
     local screen="$(tmux capture-pane -p -t "$pane" 2>/dev/null)"
     local state="$(print -r -- "$screen" | _dev_agent_screen_state)"
+    if [[ -n "$factory_window" ]]; then
+        local actual="$(tmux display-message -p -t "=${grid_session}:${index}" '#{window_id}')"
+        local branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+        [[ "$branch" == HEAD ]] && branch="HEAD@$(git rev-parse HEAD)"
+        if [[ "$ws_id" != "$factory_stamp" || "$actual" != "$factory_window" || "$branch" != "$factory_branch" ||
+              "$(git rev-parse HEAD 2>/dev/null)" != "$factory_head" || "$state" != idle ]]; then
+            print -u2 -- "Workspace changed or agent not idle ($state). No brief sent."
+            return 1
+        fi
+    fi
     if (( ! force )) && [[ "$state" == waiting ]]; then
         local question="$(print -r -- "$screen" | _dev_agent_screen_question)"
         echo -e "${RED}Not sent: tab ${index}'s agent is waiting for an answer${question:+ (${question})}${NC}"
@@ -3378,6 +5313,7 @@ _dev_agent_send() {
     # Text and Enter are separate key events: text sent with its Enter in one
     # call can sit in the input box unsubmitted. Each send is checked: tmux can
     # refuse one ("no current client") and carry on.
+    [[ -n "$factory_window" ]] && factory_typing=1
     if ! tmux send-keys -t "$pane" -l -- "$line" || ! tmux send-keys -t "$pane" Enter; then
         echo -e "${RED}Error: could not type into tab ${index}'s agent (tmux send-keys failed)${NC}"
         return 1
@@ -3408,17 +5344,28 @@ _dev_json_str() {
     print -rn -- "\"${value}\""
 }
 
-# One row per workspace tab, "index|label|path|branch|changes|agent|ctx|detail",
-# shared by status and watch so they can never disagree.
+_dev_json_optional() {
+    if [[ -n "$1" ]]; then
+        _dev_json_str "$1"
+    else
+        print -rn -- null
+    fi
+}
+
+# Status, dashboard and watch share one row per workspace, separated by US.
+# --watch emits just window ID, index, label, agent, context and detail.
+# Otherwise the first eight fields are index, label, path, branch, changes, agent, ctx
+# and detail. Then come the tool, conversation id, HEAD, upstream, ahead and behind.
 _dev_agent_rows() {
     # Each tab's git status and agent screen are read at once rather than in
     # turn: on a large repo each git status alone is a tenth of a second.
     # Pipes rather than temp files, so a dashboard closed mid-read leaves
     # nothing behind.
-    local -a table=(${(f)"$(_dev_window_table "$grid_session")"}) fds=()
-    local row fd
+    local -a table=(${(f)"$(_dev_window_table "$grid_session" "${2:-}")"}) fds=()
+    local row fd default_cmd
+    [[ "$1" == --watch ]] || default_cmd="$(_dev_agent_cfg ai_cmd)"
     for row in "${table[@]}"; do
-        exec {fd}< <(_dev_agent_row "$row")
+        exec {fd}< <(_dev_agent_row "$row" "$1")
         fds+=($fd)
     done
     for fd in "${fds[@]}"; do
@@ -3431,9 +5378,10 @@ _dev_agent_row() {
     local window_id index name workspace ws_id started branch changes agent detail ctx session screen us=$'\x1f'
     IFS="$us" read -r window_id index workspace ws_id started name <<< "$1"
     [[ -n "$workspace" ]] || return 0
-    _dev_workspace_git "$workspace"
+    local -a git_fields=("" "" "" "")
+    local tool sid running_tool
     if session="$(_dev_agent_session_of "$ws_id")"; then
-        screen="$(tmux capture-pane -p -t "=${session}:" 2>/dev/null)"
+        screen="$(_dev_agent_capture "$session")"
         agent="$(print -r -- "$screen" | _dev_agent_screen_state)"
         ctx="$(print -r -- "$screen" | _dev_agent_screen_ctx)"
         [[ "$agent" == waiting ]] && detail="$(print -r -- "$screen" | _dev_agent_screen_question)"
@@ -3442,47 +5390,110 @@ _dev_agent_row() {
     else
         agent=none
     fi
-    print -r -- "${index}${us}${name}${us}${workspace}${us}${branch}${us}${changes}${us}${agent}${us}${ctx}${us}${detail}"
+    # The watcher needs only identity and screen state. Avoid a full git
+    # status of every worktree on every poll.
+    if [[ "$2" == --watch ]]; then
+        print -r -- "${window_id}${us}${index}${us}${name}${us}${agent}${us}${ctx}${us}${detail}"
+        return
+    fi
+    _dev_workspace_git "$workspace" --lane
+    IFS='|' read -r tool sid <<< "$(tmux display-message -p -t "$window_id" '#{@dev_ai_cmd}|#{@dev_agent_sid}')"
+    [[ -n "$session" ]] && running_tool="$(tmux show-options -qv -t "=${session}:" @dev_agent_tool 2>/dev/null)"
+    tool="${running_tool:-${tool:-$default_cmd}}"
+    if [[ "$2" == --board ]]; then
+        local reason="$(_dev_lane_attention "$changes" "$agent" "$ctx" "$git_fields[4]")"
+        print -rn -- "${board_sid}${us}${window_id}${us}${board_repo}${us}${reason}${us}"
+        detail="" sid=""
+    fi
+    print -r -- "${index}${us}${name}${us}${workspace}${us}${branch}${us}${changes}${us}${agent}${us}${ctx}${us}${detail}${us}${tool}${us}${sid}${us}${(pj:\x1f:)git_fields}"
+}
+
+# Use the current observation, not a possibly stale watch notification.
+_dev_lane_attention() {
+    if [[ "$1" != <-> ]]; then
+        print -r -- "$1"
+    elif [[ "$2" == (dead|unknown|waiting) ]]; then
+        print -r -- "$2"
+    elif [[ "$3" == <-> ]] && (( $3 >= 90 )); then
+        print -r -- context
+    elif [[ "$4" == <-> ]] && (( $4 > 0 )); then
+        print -r -- behind
+    fi
+}
+
+# Stable tmux ids survive renumbering. Only sessions stamped by dev are grids.
+_dev_board_rows() {
+    local board_sid board_repo grid_session
+    while IFS='|' read -r board_sid grid_session; do
+        [[ -n "$1" && "$board_sid" != "$1" ]] && continue
+        board_repo="$(_dev_text_get -t "$board_sid" @dev_grid)"
+        [[ -n "$board_repo" ]] || continue
+        _dev_agent_rows --board "$2"
+    done < <(tmux list-sessions -F '#{session_id}|#{session_name}' 2>/dev/null)
+    return 0
 }
 
 _dev_agent_status() {
-    local json=0
-    [[ "$1" == "--json" ]] && json=1
+    local json=0 lanes=0 attention=0 opt
+    for opt in "$@"; do
+        case "$opt" in
+            --json) json=1 ;;
+            --lanes) lanes=1 ;;
+            --attention) lanes=1 attention=1 ;;
+            *) echo -e "${RED}Error: unknown option $opt${NC}" >&2; return 1 ;;
+        esac
+    done
     local repo grid_session
     _dev_agent_grid || return 1
     local us=$'\x1f'
     local -a rows=(${(f)"$(_dev_agent_rows)"})
     local row index name workspace branch changes agent ctx detail width=9 bwidth=6 state
+    local tool sid oid upstream ahead behind reason extra="" counts
+    local twidth=4
     for row in "${rows[@]}"; do
-        IFS="$us" read -r index name workspace branch changes agent ctx detail <<< "$row"
+        IFS="$us" read -r index name workspace branch changes agent ctx detail tool sid oid upstream ahead behind <<< "$row"
         (( ${#name} > width )) && width=${#name}
         (( ${#branch} > bwidth )) && bwidth=${#branch}
+        (( ${#tool} > twidth )) && twidth=${#tool}
     done
-    (( json )) || printf "  %-3s %-${width}s  %-${bwidth}s  %-10s %-8s %-12s %-40s %s\n" "#" "workspace" "branch" "state" "agent" "updated" "conversation" "detail"
-    local updated title last first conversation j_updated j_title j_last j_first
-    local tab_cmd sid default_cmd="$(_dev_agent_cfg ai_cmd)"
+    if (( lanes && ! json )); then
+        printf "  %-3s %-${width}s  %-${bwidth}s  %-10s %-${twidth}s  %-8s %-4s %-9s %-9s %-10s %s\n" "#" "workspace" "branch" "state" "tool" "agent" "ctx" "HEAD" "+/-" "attention" "upstream"
+    elif (( ! json )); then
+        printf "  %-3s %-${width}s  %-${bwidth}s  %-10s %-8s %-12s %-40s %s\n" "#" "workspace" "branch" "state" "agent" "updated" "conversation" "detail"
+    fi
+    local updated title last first conversation
     for row in "${rows[@]}"; do
-        IFS="$us" read -r index name workspace branch changes agent ctx detail <<< "$row"
+        IFS="$us" read -r index name workspace branch changes agent ctx detail tool sid oid upstream ahead behind <<< "$row"
+        if (( lanes )); then
+            reason="$(_dev_lane_attention "$changes" "$agent" "$ctx" "$behind")"
+            (( attention )) && [[ -z "$reason" ]] && continue
+        fi
+        state="$changes"
+        if (( ! json )) && [[ "$changes" == <-> ]]; then
+            (( changes )) && state="${changes} changed" || state=clean
+        fi
+        if (( lanes && ! json )); then
+            counts="-"
+            [[ -n "$ahead" ]] && counts="+${ahead}/-${behind}"
+            printf "  %-3s %-${width}s  %-${bwidth}s  %-10s %-${twidth}s  %-8s %-4s %-9s %-9s %-10s %s\n" \
+                "$index" "$name" "$branch" "$state" "$tool" "$agent" "${ctx:+${ctx}%}" "${oid[1,8]:--}" "$counts" "${reason:--}" "${upstream:--}"
+            [[ -n "$detail" ]] && print -r -- "      $detail"
+            continue
+        fi
         updated="" title="" last="" first=""
-        IFS='|' read -r tab_cmd sid <<< "$(tmux display-message -p -t "=${grid_session}:${index}" '#{@dev_ai_cmd}|#{@dev_agent_sid}')"
-        if [[ "${${tab_cmd:-$default_cmd}:t}" == claude && -n "$sid" ]]; then
+        if [[ "${tool:t}" == claude && -n "$sid" ]]; then
             IFS="$us" read -r updated title last first <<< "$(_dev_conversation_summary "$sid")"
         fi
         if (( json )); then
             # dirty is a count, or null when git could not say.
             [[ "$changes" == <-> ]] && state="$changes" || state=null
-            j_updated=null j_title=null j_last=null j_first=null
-            [[ -n "$updated" ]] && j_updated="$(_dev_json_str "$updated")"
-            [[ -n "$title" ]] && j_title="$(_dev_json_str "$title")"
-            [[ -n "$last" ]] && j_last="$(_dev_json_str "$last")"
-            [[ -n "$first" ]] && j_first="$(_dev_json_str "$first")"
-            print -r -- "{\"tab\":${index},\"label\":$(_dev_json_str "$name"),\"path\":$(_dev_json_str "$workspace"),\"branch\":$(_dev_json_str "$branch"),\"dirty\":${state},\"agent\":\"${agent}\",\"detail\":$(_dev_json_str "$detail"),\"ctx\":${ctx:-null},\"updated\":${j_updated},\"title\":${j_title},\"last_prompt\":${j_last},\"first_prompt\":${j_first}}"
-        else
-            if [[ "$changes" == <-> ]]; then
-                (( changes )) && state="${changes} changed" || state="clean"
-            else
-                state="$changes"
+            if (( lanes )); then
+                extra=",\"tool\":$(_dev_json_str "$tool"),\"head\":$(_dev_json_optional "$oid")"
+                extra+=",\"upstream\":$(_dev_json_optional "$upstream"),\"ahead\":${ahead:-null},\"behind\":${behind:-null}"
+                extra+=",\"attention\":$(_dev_json_optional "$reason")"
             fi
+            print -r -- "{\"tab\":${index},\"label\":$(_dev_json_str "$name"),\"path\":$(_dev_json_str "$workspace"),\"branch\":$(_dev_json_str "$branch"),\"dirty\":${state},\"agent\":\"${agent}\",\"detail\":$(_dev_json_str "$detail"),\"ctx\":${ctx:-null},\"updated\":$(_dev_json_optional "$updated"),\"title\":$(_dev_json_optional "$title"),\"last_prompt\":$(_dev_json_optional "$last"),\"first_prompt\":$(_dev_json_optional "$first")${extra}}"
+        else
             conversation="$(_dev_conversation_name "$title" "$last" "$first")"
             printf "  %-3s %-${width}s  %-${bwidth}s  %-10s %-8s %-12s %s %s\n" "$index" "$name" "$branch" "$state" "$agent" "${updated:--}" "$(_dev_fit "${conversation:--}" 40)" "${detail}${ctx:+ (ctx ${ctx}%)}"
         fi
@@ -3537,8 +5548,8 @@ _dev_agent_watch() {
     _dev_watch_beat() {
         local -a parts
         local key
-        for key in ${(on)${(k)prev_state}}; do
-            parts+=("${key} ${prev_label[$key]} ${prev_state[$key]}")
+        for key in ${(on)${(k)summary}}; do
+            parts+=("${summary[$key]}")
         done
         _dev_watch_emit heartbeat "*" "" "" "${(j:, :)parts}"
         if [[ -n "$watch_cmd" ]]; then
@@ -3552,12 +5563,15 @@ _dev_agent_watch() {
         fi
     }
 
-    typeset -A prev_state prev_label prev_over
-    local row index name workspace branch changes agent ctx detail us=$'\x1f'
-    for row in ${(f)"$(_dev_agent_rows)"}; do
-        IFS="$us" read -r index name workspace branch changes agent ctx detail <<< "$row"
-        prev_state[$index]="$agent" prev_label[$index]="$name"
-        [[ -n "$ctx" ]] && (( ctx >= ctx_limit )) && prev_over[$index]=1
+    # Window IDs survive moves and renumbering. Only human-facing events
+    # and the sorted heartbeat use the current tab number.
+    local -A prev_state prev_over summary
+    local row id index name agent ctx detail us=$'\x1f'
+    for row in ${(f)"$(_dev_agent_rows --watch)"}; do
+        IFS="$us" read -r id index name agent ctx detail <<< "$row"
+        summary[$index]="$index $name $agent"
+        prev_state[$id]="$agent"
+        [[ -n "$ctx" ]] && (( ctx >= ctx_limit )) && prev_over[$id]=1
     done
     trap 'reason="terminated"; return 143' TERM
     trap 'reason="interrupted"; return 130' INT
@@ -3569,33 +5583,31 @@ _dev_agent_watch() {
                 break
             fi
             sleep "$interval"
-            # The heartbeat lists prev_state, so it follows tabs added and
-            # removed while the watch runs.
             local -A seen=()
-            for row in ${(f)"$(_dev_agent_rows)"}; do
-                IFS="$us" read -r index name workspace branch changes agent ctx detail <<< "$row"
-                seen[$index]=1
-                prev_label[$index]="$name"
-                : ${prev_state[$index]:=none}
-                if [[ "${prev_state[$index]:-none}" != "$agent" ]]; then
-                    _dev_watch_emit change "$index" "${prev_state[$index]:-none}" "$agent" "$detail"
+            summary=()
+            for row in ${(f)"$(_dev_agent_rows --watch)"}; do
+                IFS="$us" read -r id index name agent ctx detail <<< "$row"
+                seen[$id]=1
+                summary[$index]="$index $name $agent"
+                if [[ "${prev_state[$id]:-none}" != "$agent" ]]; then
+                    _dev_watch_emit change "$index" "${prev_state[$id]:-none}" "$agent" "$detail"
                     if (( notify )) && [[ "$agent" == (waiting|idle|dead|unknown) ]]; then
-                        tmux set-option -w -t "=${grid_session}:${index}" @dev_attention "$agent"
+                        tmux set-option -w -t "$id" @dev_attention "$agent"
                         tmux display-message "dev: tab ${index} (${name}) is ${agent}" 2>/dev/null
                     fi
-                    prev_state[$index]="$agent"
                 fi
+                prev_state[$id]="$agent"
                 if [[ -n "$ctx" ]] && (( ctx >= ctx_limit )); then
-                    if [[ -z "${prev_over[$index]}" ]]; then
+                    if [[ -z "${prev_over[$id]}" ]]; then
                         _dev_watch_emit context "$index" "" "" "tab ${index} context ${ctx}% (≥ ${ctx_limit}%)"
-                        prev_over[$index]=1
+                        prev_over[$id]=1
                     fi
                 else
-                    prev_over[$index]=""
+                    prev_over[$id]=""
                 fi
             done
-            for index in ${(k)prev_state}; do
-                (( ${+seen[$index]} )) || unset "prev_state[$index]" "prev_label[$index]" "prev_over[$index]"
+            for id in ${(k)prev_state}; do
+                (( ${+seen[$id]} )) || unset "prev_state[$id]" "prev_over[$id]"
             done
             if (( EPOCHSECONDS - last_beat >= every )); then
                 _dev_watch_beat
@@ -3719,8 +5731,9 @@ _dev_dashboard_frame() {
         rows=(${(f)"$(_dev_agent_rows)"})
     fi
     local row index name workspace branch changes agent ctx detail running=0 name_w=0
+    local tool sid oid upstream ahead behind
     for row in "${rows[@]}"; do
-        IFS="$us" read -r index name workspace branch changes agent ctx detail <<< "$row"
+        IFS="$us" read -r index name workspace branch changes agent ctx detail tool sid oid upstream ahead behind <<< "$row"
         [[ "$agent" != (none|dead) ]] && (( running++ ))
         (( ${#name} > name_w )) && name_w=${#name}
     done
@@ -3740,7 +5753,7 @@ _dev_dashboard_frame() {
     local coord="coord-${grid_session#${DEV_SESSION_PREFIX}}" coord_state root="◇" root_text
     if tmux has-session -t "=${coord}" 2>/dev/null; then
         root="◆"
-        coord_state="$(tmux capture-pane -p -t "=${coord}:" 2>/dev/null | _dev_agent_screen_state)"
+        coord_state="$(_dev_agent_capture "$coord" | _dev_agent_screen_state)"
         root_text="${icon[$coord_state]:-?} ${(U)coord_state}"
     else
         coord_state=none
@@ -3752,7 +5765,7 @@ _dev_dashboard_frame() {
 
     local k branch_mark stem changes_text state_plain tab_cmd conversation default_cmd="$(_dev_agent_cfg ai_cmd)"
     for (( k = 1; k <= ${#rows}; k++ )); do
-        IFS="$us" read -r index name workspace branch changes agent ctx detail <<< "${rows[k]}"
+        IFS="$us" read -r index name workspace branch changes agent ctx detail tool sid oid upstream ahead behind <<< "${rows[k]}"
         if (( k == ${#rows} )); then
             branch_mark="└─" stem="      "
         else
@@ -3764,8 +5777,9 @@ _dev_dashboard_frame() {
         else
             changes_text="$changes"
         fi
+        [[ -n "$ahead" ]] && changes_text+=" · +${ahead}/-${behind}"
         print -r -- " ${branch_mark}$(_dev_fit "${index} $(_dev_fit "$name" $name_w)  ${branch} · ${changes_text}" $(( width - 4 )))"
-        tab_cmd="$(tmux show-options -w -t "=${grid_session}:${index}" -qv @dev_ai_cmd 2>/dev/null)"
+        tab_cmd="$tool"
         [[ "$tab_cmd" == "$default_cmd" ]] && tab_cmd=""
         case "$agent" in
             none) state_plain="${icon[none]} no agent${tab_cmd:+ · ${tab_cmd}}" ;;
@@ -3773,8 +5787,8 @@ _dev_dashboard_frame() {
         esac
         print -r -- "${stem}${colour[$agent]:-}$(_dev_fit "$state_plain" $(( width - 6 )))${reset}"
         [[ -n "$detail" ]] && print -r -- "${stem}$(_dev_fit "\"${detail}\"" $(( width - 6 )))"
-        [[ "${${tab_cmd:-$default_cmd}:t}" == claude ]] || continue
-        conversation="$(_dev_conversation_line "$(_dev_conversation_summary "$(tmux show-options -w -t "=${grid_session}:${index}" -qv @dev_agent_sid 2>/dev/null)")")"
+        [[ "${tool:t}" == claude && -n "$sid" ]] || continue
+        conversation="$(_dev_conversation_line "$(_dev_conversation_summary "$sid")")"
         [[ -n "$conversation" ]] && print -r -- "${stem}${colour[none]}$(_dev_fit "$conversation" $(( width - 6 )))${reset}"
     done
     print
@@ -3857,7 +5871,7 @@ _dev_dashboard() {
                         # runs the new tool.
                         local tool_ws="$(tmux show-options -w -t "=${grid_session}:${n}" -qv @dev_ws_id 2>/dev/null)" tool_session="" doing=""
                         [[ -n "$tool_ws" ]] && tool_session="$(_dev_agent_session_of "$tool_ws" 2>/dev/null)"
-                        [[ -n "$tool_session" ]] && doing="$(_dev_agent_doing "$(tmux capture-pane -p -t "=${tool_session}:" 2>/dev/null | _dev_agent_screen_state)")"
+                        [[ -n "$tool_session" ]] && doing="$(_dev_agent_doing "$(_dev_agent_capture "$tool_session" | _dev_agent_screen_state)")"
                         if [[ -n "$doing" ]]; then
                             notice="tab ${n}'s agent ${doing} — switch it from its popup (prefix $(_dev_cfg key_agent_switch))"
                         else

@@ -7,6 +7,8 @@ A lightweight zsh utility for quickly bootstrapping tmux development sessions wi
 - **Workspace grid**: `dev` inside a git repo opens one tab per worktree, so each branch gets its own window and its own AI popup
 - **Agents per tab**: choose Claude, agy, Kimi or Codex for each tab and use `prefix + 1`–`9` inside a popup to reach another tab's agent
 - **Coordinator and dashboard**: one agent per grid that briefs the others, and a live tree of every tab's agent state
+- **Factory board** across open projects with task search, Git diffs, check results and agent dispatch
+- **Portable task briefs** for building, coaching, teaching and reviewing, with local check history and project-specific practice
 - **Quick session creation**: `dev myproject` creates a 4-window tmux session
 - **Configurable windows**: editor, server, test, shell by default; set `DEV_WINDOWS` to change them
 - **Session management**: list, attach, and kill sessions easily
@@ -18,6 +20,7 @@ A lightweight zsh utility for quickly bootstrapping tmux development sessions wi
 - **zsh**: your shell (comes with macOS, install on Linux with your package manager)
 - **tmux 3.3 or newer**: terminal multiplexer (the popups use `display-popup` options added in 3.3)
 - **git**: for the workspace grid
+- **Python 3.9+ with SQLite** for the optional `dev factory` commands
 
 ```bash
 # macOS
@@ -118,6 +121,62 @@ for an answer would stop mid-turn, so that tab needs a `y` first, or `--force` f
 one whose state dev cannot read. Closing a tab with tmux's
 own `prefix + &` leaves its popups running; `dev clean` removes them.
 
+### Run several projects from one terminal
+
+Press **prefix + F** or run `dev board` from any directory. Each row belongs to a
+workspace in an open grid on this tmux server. Press `/` to search, `!` to show issues,
+and Enter to switch to the selected worktree. Press `n` and type one observable
+goal. Choose `l` to work locally or `s` to send it to the displayed agent when
+available. Use `N` for separate acceptance criteria, playbook, mode and risk.
+Press `d` for changes, `b` for the compact brief, or `R` for recent tasks.
+Press `?` for the [board controls](docs/factory.md#factory-board) and `q` to exit.
+
+Browsing and queueing never launch models. In an Agent Grid project the existing
+controller owns dispatch. Inspect detected integrations with `dev factory doctor`.
+In a standalone repo, queue several goals with `dev factory queue 'Fix totals' 'Add export'`
+and run `dev factory take 1` in a free worktree. Run `dev factory recent` even
+after closing tmux.
+
+### Run a local build through review
+
+With an [automation profile](docs/factory.md#supervised-execution), press
+`n`, enter the goal, choose `l`, then press `x` and confirm. A fresh builder
+works in the selected checkout. Named checks run in order. Only a passing
+result goes to a separate reviewer. Use `dev factory status` after a stop.
+
+For concurrent work, queue one goal per line and select provisioned worktrees.
+The following preview makes no agent calls. Remove `--dry-run` to start.
+
+```sh
+dev factory queue 'Fix totals' 'Add export' 'Repair handover'
+dev factory run --lane ../totals --lane ../export --lane ../handover --dry-run
+```
+
+The profile limits concurrent lanes. No daemon, automatic paid retry, PR
+submission or merge is involved. Agent Grid, Harness and RCL projects keep
+their existing workflows.
+
+### Carry a task between tools
+
+Start in the checkout where the work belongs. The [factory guide](docs/factory.md)
+covers project profiles, review handoffs, practice and check history.
+
+```bash
+dev factory doctor
+dev factory begin 'Keep busy tabs open' --accept 'Prune preserves an active agent' --risk medium
+dev factory brief
+dev factory check cleanup -- bats -f prune tests/lanes.bats
+dev factory handoff 'Verify the case where the active pane is a shell split.'
+dev factory retro
+```
+
+Use `--mode coach` to write the implementation yourself or `--mode teach` to request
+a worked tutorial. A saved brief is ordinary Markdown, usable without tmux. In a grid,
+`dev agent start 2 --factory --review` delivers a review brief for **tab 2's** task.
+The command reads the selected workspace even if you run it elsewhere. Repeating
+the same factory brief for the same tool skips the send. Inspect the agent before
+using `--resend`. See [delivery and history](docs/factory.md#delivery-and-history).
+
 ### Agents in a grid
 
 Each tab's `prefix + a` agent can also be driven from the command line — by you, or by another agent:
@@ -126,6 +185,9 @@ Each tab's `prefix + a` agent can also be driven from the command line — by yo
 dev agent status              # every tab: branch, changes, and whether its agent is working, idle,
                               # waiting for an answer, dead, or not started, with when its conversation
                               # last changed and its title (--json for scripts)
+dev agent status --lanes      # compare each workspace to its own upstream and see which tool is running
+dev agent status --attention  # just the lanes that need a look
+dev agent status --attention --json  # one JSON object per matching workspace
 dev agent start 2             # start tab 2's agent: the same one prefix + a opens
 dev agent start 2 --cmd agy   # start tab 2's agent using Antigravity CLI (other tabs stay on claude)
 dev agent start 2 -- --model opus        # flags for tab 2's agent, kept for its later starts
@@ -167,8 +229,9 @@ the end of the file Claude keeps the
 conversation in, under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR`). That format is Claude's, not a
 published one: what dev cannot read there is left blank, never an error. Tabs using other tools leave these fields blank.
 
-`watch` runs `watch_cmd` (or `DEV_WATCH_CMD`) at each heartbeat and passes its output through, so a
-repo can add its own checks — CI or review status, say.
+`watch` follows each tmux window when tabs move or get renumbered. It reads agent screens
+without running Git status on each poll. At each heartbeat it runs `watch_cmd` (or
+`DEV_WATCH_CMD`) and passes its output through so a repo can add CI or review checks.
 
 `prefix + S` opens the grid's **coordinator**: one agent per grid, started in the repo root, whose job
 is to brief and check on the tab agents with `dev agent ...` (it finds its grid through `DEV_GRID`).
@@ -185,11 +248,41 @@ to close. It never types into an agent.
  │
  ├─ 1 myrepo        main · clean
  │    ○ no agent
- ├─▶2 myrepo-feat   feat · 3 changed
+ ├─▶2 myrepo-feat   feat · 3 changed · +2/-1
  │    ● WAITING · ctx 42%
  │    "Allow edit to dev.zsh?"
  └─ 3 myrepo-keep   keep · clean
       ◐ IDLE
+```
+
+### Reviewing work across branches
+
+`dev agent status --lanes` lists the tool, agent state, context usage when visible, HEAD and
+upstream for each workspace. A running agent takes precedence over the tab's next launch setting.
+In both the table and the dashboard, `+2/-1` means two commits ahead and one behind the
+branch's configured upstream. Counts use local Git refs. The command never fetches or guesses
+a base branch. A dash means the comparison is unavailable.
+
+`--attention` includes the lane columns and keeps rows with a missing workspace, a Git error,
+a dead, unreadable or waiting agent, context usage of at least 90%, or commits behind upstream.
+The attention column shows the first applicable reason. With either flag, `--json` adds
+`tool`, `head` (full commit ID), `upstream`, `ahead`, `behind` and `attention` to the usual
+JSON lines. Unavailable values are `null`. Plain `dev agent status --json` keeps its original fields.
+
+#### Optional LazyVim picker
+
+With Neovim 0.10+, Snacks picker and a `dev` executable supporting `--lanes`, copy
+[`contrib/dev-lanes.lua`](contrib/dev-lanes.lua) to `~/.config/nvim/after/plugin/dev-lanes.lua`.
+Run `:DevLanes` from a file in an open grid, or `:DevLanes!` to filter for attention.
+Choose a workspace to open its file picker. The command leaves the editor's current directory
+and tmux selection alone.
+
+To try it once from a source checkout while keeping an older `dev` on your PATH, run these
+commands in Neovim from the checkout root, then open a file from a grid.
+
+```vim
+:lua vim.g.dev_lanes_cmd = { "zsh", vim.fn.fnamemodify("dev.zsh", ":p") }
+:luafile contrib/dev-lanes.lua
 ```
 
 ### Choosing the workspaces
@@ -212,7 +305,14 @@ than falling back to git.
 It never removes the main checkout, refuses a worktree with uncommitted changes unless you pass
 `--force`, and keeps the branch, so your commits stay. To remove through your own tool, one that also
 drops a database for example, set `worktree_remove_cmd`; `{path}`, `{branch}` and `{force}` are filled in.
-Scripts and agents must pass `--yes`.
+Scripts and agents must pass `--yes`. If a custom command reports success but leaves the
+directory in place, the tab stays open.
+
+`grid remove` and `grid prune` keep tabs whose agents are working, waiting for an answer, or
+showing an unrecognized screen. Finish the turn first. Use `--force` only if interrupting the
+agent is intentional. For `remove`, that flag also permits discarding uncommitted changes.
+`--yes` alone skips the prompt. When the directory is already missing, removing its tab
+leaves Git's worktree registrations alone.
 
 `prefix + N` does the same as `dev grid add`, asking for the branch in a small popup. A grid holds up to
 9 tabs, so `prefix + 1`-`9` always reaches them.
@@ -332,12 +432,13 @@ Persistent popup windows for AI coding, kanban boards, git management, and a scr
 | `prefix + W` | Close this tab and its popups | keeps the worktree; asks first if its agent may be busy |
 | `prefix + S` | The grid's coordinator agent | one per grid |
 | `prefix + O` | Dashboard: the grid as a tree of its agents | 1-9 select, Enter go, a open agent, s start, t switch tool, q close |
+| `prefix + F` | Factory board | Search all open grids, inspect changes, run checks and dispatch tasks |
 | `prefix + 1-9` | Tab N; inside an agent popup or the coordinator, tab N's agent | one key from agent to agent; a digit you bound yourself is left alone |
 
-All popups open at 90% x 90% with a single border.
+The dashboard and factory board use 95% of the terminal. Agent popups use 90%.
 
 Every key is configurable (`dev config set key_agent V`; also `key_agent_switch`, `key_term`, `key_git`, `key_kb`,
-`key_new`, `key_coordinator`, `key_overview`, `key_remove`, `key_close`). dev never takes a key you bound yourself: it leaves your binding alone, says which of its
+`key_new`, `key_coordinator`, `key_overview`, `key_factory`, `key_remove`, `key_close`). dev never takes a key you bound yourself: it leaves your binding alone, says which of its
 keys it skipped, and `dev help` marks them `not bound`.
 
 Two of tmux's own defaults are replaced, since they are not yours: `prefix + 1`-`9` (dev's digits
@@ -454,7 +555,7 @@ variable overrides the file for as long as it is set.
 | `ai_args` | `DEV_AI_ARGS` | `--enable-auto-mode` for claude, `--mode auto` for agy, `--auto` for kimi, none otherwise | Flags for the AI tool |
 | `ai_args_claude`, `ai_args_agy`, `ai_args_kimi`, `ai_args_codex` | `DEV_AI_ARGS_CLAUDE`, `DEV_AI_ARGS_AGY`, `DEV_AI_ARGS_KIMI`, `DEV_AI_ARGS_CODEX` | unset | Flags for one tool only; override `ai_args`, so a switch to another tool never inherits them |
 | `ssh_key` | `DEV_SSH_KEY` | unset | Key to `ssh-add` before the AI tool starts |
-| `key_agent`, `key_agent_switch`, `key_term`, `key_git`, `key_kb`, `key_new`, `key_coordinator`, `key_overview`, `key_remove`, `key_close` | `DEV_KEY_AGENT`, `DEV_KEY_AGENT_SWITCH`, … | `a`, `A`, `j`, `g`, `k`, `N`, `S`, `O`, `X`, `W` | Popup and grid keys (after `prefix`) |
+| `key_agent`, `key_agent_switch`, `key_term`, `key_git`, `key_kb`, `key_new`, `key_coordinator`, `key_overview`, `key_factory`, `key_remove`, `key_close` | `DEV_KEY_AGENT`, `DEV_KEY_AGENT_SWITCH`, … | `a`, `A`, `j`, `g`, `k`, `N`, `S`, `O`, `F`, `X`, `W` | Popup and grid keys (after `prefix`) |
 | `agent_launch_cmd` | `DEV_AGENT_LAUNCH_CMD` | unset | Start grid agents with your own command; `{ws}`, `{path}`, `{sid}` are filled in |
 | `worktree_create_cmd` | `DEV_WORKTREE_CREATE_CMD` | unset | Create `dev grid add` worktrees with your own command; `{branch}` is filled in |
 | `worktree_remove_cmd` | `DEV_WORKTREE_REMOVE_CMD` | unset | Remove `dev grid remove` worktrees with your own command; `{path}`, `{branch}`, `{force}` are filled in |

@@ -1,0 +1,14 @@
+{
+  "linked_only": false,
+  "requires": ["dev.zsh", "tests/test_helper.bash"],
+  "workflow": [
+    "Prove the bug in an isolated test before changing the CLI. Keep the user's live tmux server out of tests.",
+    "Verify the actual terminal output, error exits and both sourced and installed entry points.",
+    "Run the affected test files first. Check the complete suite before a release."
+  ],
+  "checks": {
+    "syntax": ["zsh", "-n", "dev.zsh"],
+    "factory": ["bats", "tests/factory.bats"],
+    "suite": ["bats", "tests/"]
+  }
+}

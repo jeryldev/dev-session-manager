@@ -44,7 +44,8 @@ switch_to() {
         [ -n "$(tmux capture-pane -p -t "$next" | tr -d '[:space:]')" ] && break
         sleep 0.2
     done
-    tmux swap-pane -d -s "$next" -t "$old"
+    # Replace the screen and its launch stamp together, as one server command.
+    tmux swap-pane -d -s "$next" -t "$old" \; set-option -t "=${AGENT}:" @dev_agent_pane "$next"
     tmux kill-pane -t "$old"
 }
 
@@ -269,4 +270,16 @@ PY
     run zsh -c 'cd "$1" && source "$2" 2>/dev/null; dev agent watch --interval 0.5 --for 1' _ "$REPO" "$DEV_ZSH" </dev/null
     [ "$status" -eq 0 ]
     [[ "$output" == *heartbeat* ]]
+}
+
+@test "swapping two tabs keeps each agent's state without rescanning worktree contents" {
+    start_agent_showing claude-2.1.286-idle.txt
+    export GIT_TRACE2_EVENT="$BATS_TEST_TMPDIR/git-events"
+    watch_for --for 6 --every 1
+    tmux swap-window -s '=dev-myrepo-grid:1' -t '=dev-myrepo-grid:2'
+    finish
+    grep -q 'heartbeat.*1 myrepo none.*2 myrepo-feat idle' "$OUT"
+    grep -q 'heartbeat.*1 myrepo-feat idle.*2 myrepo none' "$OUT"
+    [ "$(grep -c ' → ' "$OUT")" -eq 0 ]
+    [ "$(grep -c '"name":"status"' "$GIT_TRACE2_EVENT")" -eq 0 ]
 }

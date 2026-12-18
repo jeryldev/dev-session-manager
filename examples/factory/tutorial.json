@@ -1,0 +1,16 @@
+{
+  "mode": "teach",
+  "linked_only": false,
+  "requires": ["mix.exs"],
+  "workflow": [
+    "Read the local project instructions and framework documentation. Identify the invariant and predict a failing example.",
+    "For teach mode, write a worked tutorial with exact edit locations, commands, expected output and an exercise with a different input. In coach mode let the learner type.",
+    "Run fast checks per change. Reserve full validation for the branch milestone. For UI work exercise the real user journey and inspect the images.",
+    "End with a question that tests the underlying idea on a new example."
+  ],
+  "checks": {
+    "compile": ["mix", "compile", "--warnings-as-errors"],
+    "format": ["mix", "format", "--check-formatted"],
+    "focused": ["mix", "test", "--stale"]
+  }
+}

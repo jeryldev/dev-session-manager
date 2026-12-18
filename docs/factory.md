@@ -1,0 +1,402 @@
+# A task that can move between tools
+
+The optional `dev factory` commands need Git, a checkout with a commit and Python 3.9+
+with SQLite. No cloud account or model is required. The example below uses this repo.
+With an older installed version, substitute `zsh /absolute/path/to/dev.zsh` for `dev`.
+
+## Factory board
+
+Run `dev board` or `dev factory board` from any directory, or use **prefix + F**
+in tmux. The interactive view needs Python's curses module. It shows workspaces in
+open grids on the current tmux server. It doesn't scan your home directory or read
+agent conversation files. A grid opened by an older version may need `dev reload`
+from the new install to get the shortcut. Change it with `dev config set key_factory V`
+if F is already in use.
+
+| Keys | Action |
+|---|---|
+| `j` / `k`, arrows, `g` / `G` | Move, or go to the first or last match |
+| `/`, `!`, Esc | Search by project, branch, task, tool or agent state, toggle attention, reset |
+| Enter | Visit the selected tmux workspace |
+| `n` | Enter one observable goal. Choose `l` for local only, `s` to send to the displayed agent if offered, or Esc to cancel |
+| `N` | Define a separate goal, acceptance criterion, playbook, mode and risk |
+| `+`, `t` | Add a local goal or show this clone's queue. Press `t` again and enter its number to take it locally |
+| `R` | Inspect the most recent task per worktree and branch, including work outside open grids |
+| `b`, `d` | Read the compact brief or inspect a diff. Press the same key again for the summary |
+| `p` | Ask the project's existing merge guard to check a PR after confirmation, if enabled |
+| `J` / `K`, Page Down / Up | Scroll details one line or page |
+| `h` | Append a handoff to this task |
+| `s`, `r` | Confirm sending the task or a read-only review request to the selected agent |
+| `x` | Confirm a configured foreground run or continue a ready checkpoint in this workspace |
+| `v` | Choose a named profile check, confirm it, inspect its output and return with Enter |
+| Space, `?`, `q` | Refresh, show help, quit |
+
+The summary refreshes about five seconds after each read. Detail views are snapshots.
+The diff compares tracked changes against the commit at task creation, including later
+commits, staged edits and unstaged edits. Without a task it compares against HEAD.
+Untracked entries appear by name. Each section stops at 256 KiB. Changes already in
+the working tree when you started the task can appear in the diff.
+
+Attention includes agent questions, unreadable screens, high context use, missing
+workspaces, Git errors, upstream lag, failed, stale or incomplete checks, missing
+configured results and setup issues. `dev board --attention --once` prints a snapshot.
+`dev board --json` emits an array of workspace summaries, including task goals and
+acceptance criteria. It omits handoff notes, check arguments and screen contents.
+
+The quick path uses the selected tool. Sending a saved task with `s` or `r`
+offers the configured tool plus Claude, Codex, Kimi and agy for a new agent.
+An idle agent receives the brief in its current session. A review request alone
+doesn't create an independent reviewer. For a separate review, finish that agent
+first, then select another tool or a fresh session. Inspect the brief before sending.
+
+## Local queue and recovery
+
+From an ordinary Git repo, enter one goal per line. No numbering, model, profile
+or new worktree is needed. Paste into this shell command, then press Ctrl-D.
+
+```sh
+dev factory queue --stdin
+```
+
+Alternatively, give one quoted argument per goal. These commands keep the work local.
+
+```sh
+dev factory queue 'Preserve a busy tab' 'Report stale checks'
+dev factory queue --json
+dev factory take 1 --kind bug --accept 'Pruning leaves the busy tab open'
+dev factory recent
+```
+
+Linked worktrees share this queue. Identical pending lines after trimming are
+ignored. Taking a goal and starting its task happen in one transaction. If a
+task already exists, choose another worktree or deliberately use `take 1 --new`
+to replace the active task. Use `queue --drop 2` to remove a pending goal.
+Taking a goal never provisions a worktree, consumes a slot or starts an agent.
+
+`recent [--json]` also works outside a repo without tmux. It reads the latest
+entry per checkout and branch from local factory databases, grouped by database
+modification time. The last check exit and recorded automation state are historical. Reopen the recorded
+worktree, confirm its branch and run `dev factory status` to assess freshness.
+Paths may have moved. No action is automatically resumed.
+
+## Supervised execution
+
+This is an opt-in foreground command for a **trusted standalone repository**.
+It needs a local profile, a CLI that can take a prompt on stdin, and at least
+one named check. The [Codex example](../examples/factory/codex.json) is for
+this repository. Run `dev factory profile --init` for a new profile or
+`dev factory profile` to locate an existing one. Keep your own check commands.
+Add this property to the JSON object to use a single Codex account.
+
+```json
+"automation": {"jobs": 2, "build": "codex", "review": "codex"}
+```
+
+`jobs` defaults to 1 and accepts 1 through 8. A slot covers the whole lane,
+including verification and review. Choose a number your machine, test
+services and provider can support. Run `dev factory doctor` to inspect the
+profile. Browsing, queuing and dry runs consume no model calls.
+
+### One task
+
+Use a clean checkout on a named branch. In the board, choose `n`, enter an
+observable goal and press `l` to save it locally. Press `x` and confirm to
+start. Alternatively, use these commands.
+
+```sh
+dev factory begin 'Fix the duplicate payout' --accept 'One posting per request'
+dev factory run --dry-run
+dev factory run
+dev factory status
+dev factory timeline
+```
+
+The builder receives a compact brief. On a successful exit with changes,
+DSM runs the configured checks in profile order, stopping at the first failure.
+After all pass it starts a fresh reviewer with just the goal, distinct acceptance
+criterion, baseline commit, check names and review instructions. The reviewer
+reads the actual checkout, including new files. Builder output, handoffs and
+previous verdicts stay out of that prompt.
+
+The Codex shorthand uses `codex exec --ephemeral --sandbox workspace-write -`
+for building and a separate `--sandbox read-only` invocation for review. Both
+use your local CLI configuration and may consume quota. The reviewer has its
+own conversation. Using the same model twice can still produce correlated mistakes.
+The interactive `r` shortcut remains a request in a popup and never counts as
+this verdict.
+
+### Three goals and two slots
+
+Prepare three clean linked worktrees on different branches in the **same
+clone** with the project's usual provisioning. Give each lane its own ports,
+database and other mutable resources if needed. Close its agent popup first.
+
+```sh
+dev factory queue --stdin <<'GOALS'
+Handover preserves the assigned owner
+Fix ledger rounding for split payments
+Export a monthly ledger report
+GOALS
+dev factory run --lane ../handover --lane ../ledger --lane ../reports --dry-run
+dev factory run --lane ../handover --lane ../ledger --lane ../reports
+```
+
+DSM pairs pending goals in order with the supplied paths, checks executable
+availability for the requested steps, validates the batch,
+then moves the goals to task records in one transaction. Each lane takes one
+goal. Extra goals stay queued. With two slots the third task waits until a
+slot opens. A failure stops only its lane. Existing tasks are never replaced
+by a batch. Use `begin --new` or `take ID --new` deliberately to reuse a branch.
+
+The command holds one coordinator lock per clone and a lock per selected
+workspace. It checks for stamped agent popups on the current tmux server.
+Keep other editors and workers out of those lanes. DSM cannot reserve against
+unrelated processes or other tmux servers. No worktree is created or removed.
+Agent Grid, Harness, RCL, learning markers and non-build modes disable execution.
+
+### Stop and resume
+
+Use `--through build` or `--through checks` for a planned stop. Ctrl-C
+interrupts active commands. Use `status` in each lane to see its checkpoint.
+`timeline --json` shows recorded attempts and local verdicts. An abrupt exit
+may leave an interrupted attempt with no confirmed outcome. Inspect the
+checkout and any surviving processes before proceeding.
+
+| Situation | Action |
+|---|---|
+| Ready at a planned stop | `dev factory resume` or `x` on the board |
+| Several ready lanes | `dev factory resume --lane ../handover --lane ../ledger --lane ../reports` |
+| Failed or interrupted step, same inputs | Inspect first, then `dev factory resume --retry` to repeat that step |
+| Edited files, changed checks, manually finished build or requested changes | Inspect the fix, then `dev factory resume --recheck` for all checks and a fresh review |
+| Already approved on unchanged inputs | `resume` skips the lane |
+
+Retries may consume quota. DSM never automatically starts a repair loop.
+No path resumes a guessed provider conversation. A scheduled task cannot also
+be sent through `agent start --factory`, and previously dispatched tasks cannot
+be scheduled. Start a separate local task if you intentionally change workflows.
+
+The review verdict is local to a fingerprint of HEAD, the Git index, unstaged
+edits, nonignored new files and profile inputs. Changing only the slot count
+preserves the verdict. Ignored files, dependencies,
+external services and tool versions fall outside this fingerprint. Dirty edits
+remain provisional. Recheck after committing. A local approval cannot establish
+CI, PR readiness or permission to release.
+
+### Other providers
+
+Either role can instead be a nonempty argument array for a trusted executable.
+DSM starts a new process in the lane with a prompt on stdin. The builder should
+leave local edits and exit zero on success. The reviewer must use fresh context,
+operate read-only and return a single line on stdout within 2 KiB, either
+`APPROVE` or `CHANGES: <file, line, failure and reproduction>`. Anything else
+stops the lane. Use stderr for diagnostics. DSM checks for checkout changes
+during verification and review. A custom adapter is responsible for its own
+sandbox, session isolation and any external side effects. Inspect the adapters,
+repository instructions, hooks and checks before authorizing a run.
+
+## Respect existing controllers
+
+`doctor` looks for `bin/agent-grid` and the `grid-controller`, `harness-task`
+and `rcl-converge` skill files in the checkout and primary worktree. These are
+local hints. They do not prove authentication, live assignments or PR readiness.
+
+- Agent Grid keeps ownership of workers and reviews. Use its existing controller
+  for assignments. Factory dispatch is disabled, including `--resend`. You can still
+  visit a workspace, inspect a brief, save local notes and run configured checks.
+- A detected Agent Grid controller or Harness task workflow disables the local
+  queue to avoid a second assignment list. Existing manual agent commands outside
+  `--factory` are unchanged.
+- For a trusted project with the appropriate guard, set `"guarded_merge": true`
+  in the local profile. Run `dev factory gate 123` or use `p` on the board.
+  This runs exactly `bin/guarded-merge 123 --dry-run` in the primary checkout.
+  Check that script before enabling this option. It is executable project code,
+  may read remote status, and must honor the dry-run contract. The CLI returns
+  the guard's exit code. Read its output for queued, merged or blocked states.
+  The board never runs this on refresh. DSM does not dispatch RCL, enqueue a PR,
+  post comments or grant approval.
+
+## Start where the work will happen
+
+```sh
+dev factory doctor
+dev factory begin 'Keep a busy tab during cleanup' \
+  --accept 'A working agent survives grid prune until explicitly stopped' --risk medium
+dev factory brief
+dev factory check cleanup -- bats -f 'prune' tests/lanes.bats
+dev factory handoff 'Reproduced on a missing worktree. Check the waiting-agent case next.'
+dev factory status
+```
+
+Use the same check name on the failing and passing runs. Capture why the failure was correct,
+how you inspected the result and what is still unverified in a handoff. Checks run from the
+checkout root and return the command's exit status. Output stays on the terminal. A runner
+returning zero after skipping all tests still returns zero. Inspect the output.
+
+With `dev factory begin 'Pruning preserves a busy workspace'` the goal doubles
+as the acceptance criterion. Add `--accept` when the outcome needs clarification.
+Use `begin --kind bug` for a reproducer and regression checks, `feature` for observable
+acceptance cases, `refactor` for behavior parity, and `performance` for a repeatable
+baseline. `investigate` selects read-only review mode. The CLI defaults to `general`.
+The playbook travels with the task across handoffs. It guides the reader and never
+launches commands automatically.
+
+Choose a mode at `begin` with `--mode`.
+
+| Mode | Who writes the code | What the brief asks for |
+|---|---|---|
+| `build` (default) | Implementer | Reproduce, repair, verify the real result and seek review |
+| `coach` | Learner | Ask for a prediction, give a hint and wait |
+| `teach` | Implementer | Build a verified tutorial with edit locations and a transfer exercise |
+| `review` | Neither | Inspect the diff and report reproducible findings |
+
+Risk defaults to `high` for an independent review, invariant tests and rollback considerations.
+`medium` asks for a test specification and independent verification. `low` uses the mode's
+basic instructions. Mode and risk guide the recipient. They do not sandbox a tool or choose a model.
+
+## Delivery and history
+
+The default brief keeps the latest run per check and the latest handoff when
+that saves space. Make each handoff self-contained, including unresolved blockers.
+The brief points to earlier history. Approved lessons and current guidance are
+retained. Aliases of the same file and a bare `@AGENTS.md` forwarder are listed
+once. Provider-specific files remain separate.
+
+```sh
+dev factory brief --stats       # actual byte counts, not token estimates
+dev factory brief --full        # all runs and handoffs
+dev factory brief --full --save
+```
+
+Factory sends are serialized per worktree, including agent startup. A repeated
+brief with the same task, tool and text is skipped, even after a restart. New
+handoff text or a new revision can change that fingerprint. Different edits to
+an already dirty checkout may produce identical text. For an intentional repeat,
+inspect the agent first and run `dev agent start 2 --factory --resend`.
+This option does not bypass the busy-agent or controller checks.
+
+An interrupted or uncertain send appears as `unconfirmed` in status and the board.
+Check the popup before retrying. Delivery confirms only the terminal receipt.
+It does not mean the agent read the file or finished the job. Explicit manual
+messages and `--brief` file sends are outside this duplicate check.
+
+## Hand off to another tool
+
+```sh
+dev factory brief --review                     # inspect the exact request
+dev factory brief --save                       # private Markdown file, prints its path
+dev agent start 2 --cmd codex --factory --review
+```
+
+The last command generates the brief from **tab 2's worktree**, even from another directory.
+It uses the existing agent delivery checks. If a different tool already owns the tab, finish
+that turn and switch tools first. An existing session can receive another brief. Start a fresh
+session for an independent review. Check tool access to the saved file before relying on it.
+
+You can give the Markdown to another CLI or editor. For custom tools, delivery and screen
+recognition depend on their terminal interface. Only the explicit agent command sends anything.
+A new task uses `begin --new`. See `history` for earlier tasks in this checkout and
+`brief --task 1` to read one on the current branch. Archived briefs are reconstructed with
+today's HEAD, profile, lessons and result freshness.
+
+## Define a project once
+
+`dev factory profile` prints the local filename and effective defaults. `profile --init`
+creates the file exclusively and prints its path. Edit that file or copy a reviewed example into
+a **new** profile. This example is for the manager itself.
+
+```sh
+profile=$(dev factory profile --init) && cp examples/factory/cli.json "$profile"
+dev factory check syntax
+dev factory check factory
+```
+
+Also see the [provisioned worktree](../examples/factory/agent-grid.json) and
+[worked tutorial](../examples/factory/tutorial.json) profiles.
+
+- `mode` sets the default for quick goals and the CLI. The tutorial example uses
+  `teach`. An explicit mode overrides it and investigations always select review.
+- `workflow` is a list of instructions. The brief also names local guidance files and
+  directories for the recipient to read. Review which instructions apply to each change.
+- `linked_only` requires a linked Git checkout for builds and checks. It defaults to true
+  when `bin/agent-grid` exists. A review brief can still be read from the primary checkout.
+- `requires` lists files relative to the checkout. The manager checks their presence before
+  a build, a build brief or a check. Presence alone cannot verify a database or port.
+- `checks` maps names to argument arrays. They run on explicit checks and during supervised execution.
+  An ad hoc command cannot override a configured name. Treat commands, including test
+  runners and scripts in the checkout, as code you are choosing to execute.
+
+Only the user config directory supplies executable check definitions. A tracked JSON file
+cannot register a check by itself. `doctor` is read-only. Its optional `--claude` checks for
+references to retired review roles and direct compilation in the Elixir Stop hook. Its
+warnings are pattern matches. Review the actual instructions before changing any hook.
+
+## Turn a mistake into practice
+
+```sh
+dev factory retro
+dev factory learn 'Track stable window IDs across tab moves.' \
+  --exercise 'If tab 2 becomes tab 1, which identifier should the watcher retain?'
+dev factory practice
+dev factory practice 1 --reveal
+dev factory practice 1 --grade good
+dev factory lessons
+dev factory promote 1
+dev factory retire 1
+```
+
+Use the ID printed by `learn`. Try a fresh example before revealing the answer. Grade
+`again` for immediate repetition. Successive `good` grades schedule review in 1, 3, 7, 14
+and then 30 days. Run `practice` to see the next due exercise.
+
+A candidate is available for practice immediately. Only `promote` includes it in future
+briefs for this repository. `retire` removes it from those briefs and the due queue.
+Previously exported files stay unchanged. Review the rule against two distinct failures
+or a demonstrated invariant, then encode it in a deterministic test when possible.
+These commands change local guidance and recall schedules. They never train model weights,
+edit a rule file, or independently approve a release.
+
+`retro` groups completed checks by name across tasks in this repository. A recovered task has
+a successful exit after its last failure for that name. A planned red test counts as a failure
+too. Compare causes before drawing conclusions. A repeated name can cover different commands.
+`doctor`, `status` and `retro` accept `--json`.
+
+## Evidence and storage
+
+A passing check is tied to a clean Git HEAD before and after execution. A change of branch
+or HEAD during the command invalidates it. Uncommitted edits during a successful check
+get the weaker `working-tree` label. A different commit, changed configured arguments
+or subsequent edits invalidate a clean pass. Results for edited files cannot distinguish
+two dirty snapshots. An interrupted command can leave an `incomplete` entry. Rerun before
+relying on any result. These local observations cannot attest CI, review or deployment.
+
+The local profile lives under `$XDG_CONFIG_HOME/dev-session-manager/factory` (default
+`~/.config` for the base). SQLite records and exported briefs live under
+`$XDG_STATE_HOME/dev-session-manager/factory` (default `~/.local/state` for the base).
+A hash of the absolute Git common directory separates clones. Linked worktrees share
+profiles and lessons. A task belongs to a checkout path and branch, or a detached commit.
+Moving a clone changes its key. Reusing a branch and path can restore an old task.
+Check `status` and use `begin --new` for unrelated work.
+
+Task notes and exercises are local plaintext. Keep secrets out of them. Check records
+include the name, time, HEAD, command digest and exit status, without command output or
+raw argument lists. Profile commands themselves are plain JSON. No transcripts are imported.
+Automation also records the step, timestamp, executable name, fingerprints,
+state, brief failure details and requested changes. Keep sensitive data out
+of reviewer findings. The terminal and providers may have separate logging.
+
+## When setup fails
+
+If the doctor flags a masked provisioning failure, check the local
+`worktree_create_cmd`. A hook that prints the directory and exits zero tells
+the grid it may open a tab. The following example returns the provisioner's
+failure status. It assumes a provisioning tool at `bin/agent-grid` where applicable.
+
+```ini
+worktree_create_cmd = p="$HOME/.worktrees/$(basename "$PWD")/$(printf %s {branch} | tr / -)"; mkdir -p "$(dirname "$p")" && { git worktree add -q "$p" {branch} 2>/dev/null || git worktree add -q -b {branch} "$p"; } >&2 && { if [ -x bin/agent-grid ]; then bin/agent-grid worktree provision "$p" >&2; fi; } && printf "%s\n" "$p"
+```
+
+After a failure Git may still have registered the worktree. Inspect it and finish
+provisioning before retrying. Opening an existing tab or workspace can bypass
+the create hook. A project profile's `requires` check applies to factory builds
+even when a workspace already exists. Plain `dev grid` and direct agent launches
+without `--factory` retain their existing behavior.
