@@ -385,3 +385,24 @@ assert events[-1]["state"]=="approved"'
     [ "$status" -eq 0 ]
     [ "$(grep -c build "$LOG/calls")" -eq 4 ]
 }
+
+
+@test "a failed scheduler check retains its exit for status and retro across a retry" {
+    begin_task
+    touch "$LOG/fail"
+    factory run
+    [ "$status" -ne 0 ]
+    [ ! -e "$LOG/main.review" ]
+    factory status --json
+    echo "$output"
+    [[ "$output" == *'"smoke": "failed"'* ]]
+    factory retro --json
+    python3 -c 'import json,sys; a=json.load(sys.stdin)["checks"]["smoke"]; assert (a["runs"],a["failures"],a["recovered_tasks"])==(1,1,0)' <<<"$output"
+    rm "$LOG/fail"
+    factory resume --retry
+    [ "$status" -eq 0 ]
+    factory retro --json
+    python3 -c 'import json,sys; a=json.load(sys.stdin)["checks"]["smoke"]; assert (a["runs"],a["failures"],a["recovered_tasks"])==(2,1,1)' <<<"$output"
+    [ "$(grep -c ' build$' "$LOG/calls")" -eq 1 ]
+    [ "$(grep -c ' review$' "$LOG/calls")" -eq 1 ]
+}

@@ -2892,6 +2892,8 @@ def advance(args, directory, common, task, step, rev, signature, fds, mask, stop
                     options = argparse.Namespace(name=name, argv=[])
                     code = run_check(db, options, task, checks, mask,
                                      lambda cmd: invoke(cmd, root, "", None, fds, mask, stop))
+                    # A completed check is evidence even if the step fails or validation stops.
+                    db.commit()
                 elif step == "build":
                     report = evidence(db, task, checks)
                     prompt = render(db, task, report, guidance, settings, False, automated=True)
