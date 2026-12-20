@@ -2789,14 +2789,20 @@ def read_login(expected):
 def account_check(db, args, task, contract):
     expected = (contract or {}).get("account")
     outcome, login, reason = read_login(expected)
+    recorded = bool(task)
     if task:
-        db.execute("INSERT INTO accounts(task,expected,actual,outcome,recorded) VALUES(?,?,?,?,?)",
-                   (task["id"], expected, login, outcome, int(time.time())))
+        try:
+            db.execute("INSERT INTO accounts(task,expected,actual,outcome,recorded) VALUES(?,?,?,?,?)",
+                       (task["id"], expected, login, outcome, int(time.time())))
+        except sqlite3.Error:
+            # gh has already answered: a locked or read-only store must not hide the result or change the exit.
+            recorded = False
+            print("Not recorded: the task store could not be written.", file=sys.stderr)
     else:
         print("Not recorded: no task on this branch.", file=sys.stderr)
     if args.json:
         print(json.dumps(dict(ok=outcome == "ok", outcome=outcome, expected=expected, actual=login,
-                              recorded=bool(task))))
+                              recorded=recorded)))
     elif outcome == "ok":
         print(f"ACCOUNT OK {login}")
     elif outcome == "mismatch":

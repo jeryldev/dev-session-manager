@@ -154,9 +154,11 @@ assert json.load(sys.stdin)["account"]["outcome"]=="ok"'
     stub_gh 'printf "octo-dev\nextra\n"'
     factory account
     [ "$status" -eq 8 ]
+    [[ "$output" != *"octo-dev"* && "$output" != *"extra"* ]]
     stub_gh 'echo "octo dev"'
     factory account
     [ "$status" -eq 8 ]
+    [[ "$output" != *"octo dev"* ]]
     factory status --json
     printf '%s' "$output" | python3 -c '
 import json,sys
@@ -197,4 +199,23 @@ assert d=={"ok":True,"outcome":"ok","expected":"octo-dev","actual":"octo-dev","r
     use_profile '{"contract":"standard"}'
     factory brief
     [[ "$output" != *"dev factory account"* && "$output" == *"No account is configured"* ]]
+}
+
+@test "a store that cannot be written still prints the result and keeps the exit" {
+    use_profile '{"contract":{"account":"octo-dev"}}'
+    begin_task
+    store="$(find "${XDG_STATE_HOME:-$HOME/.local/state}/dev-session-manager" -name tasks.sqlite3 | head -1)"
+    [ -n "$store" ]
+    chmod 444 "$store"
+    stub_gh 'echo octo-dev'
+    factory account
+    chmod 644 "$store"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ACCOUNT OK octo-dev"* ]]
+    [[ "$output" == *"Not recorded: the task store could not be written."* ]]
+    stub_gh 'echo someone-else'
+    chmod 444 "$store"
+    factory account
+    chmod 644 "$store"
+    [ "$status" -eq 7 ]
 }
