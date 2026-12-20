@@ -1823,6 +1823,39 @@ MODES = {
     "teach": "Build with a worked tutorial. Show the failing test first, exact placement, rationale and expected output for each step. Verify each example and finish with a transfer exercise.",
 }
 
+REPORT_LIMIT = 4 * 1024 * 1024
+UNTRACKED_LIMIT = (2000, 16 * 1024 * 1024)  # files and bytes counted per size reading
+PLACEHOLDER = re.compile(r"<[^<>\n]*>")  # template text, never evidence
+REPORT_HEADINGS = ("Outcome", "Proof", "Bug-class checklist", "What changed", "Owner questions", "Open items")
+STANDARD_CONTRACT = {
+    "size_limit": 600,
+    "report": ["Plan", "RED", "Mutations", "Property tests", "Verification", "Test compile or Build",
+               "Checks", "Review", "Read-back"],
+    "bug_classes": [
+        "A write that reads, then decides, locks and rechecks inside the transaction",
+        "A save that omits a field keeps the stored value",
+        "Malformed, stale or forged events get a fallback, never a crash",
+        "Retried jobs and writes name their idempotency key",
+        "Inputs normalise case, whitespace and ids",
+        "Migrations use generated versions and a safe rollback",
+        "API contract changes are documented with the change",
+        "Refusals are tested as the right and the wrong role",
+        "Domain edge cases are tied to an oracle figure",
+        "Dates are read once and re-runs are safe",
+        "Form values and their version come from one read; restricted options are rechecked at the write",
+        "Async jobs pin the id when queued and recheck it when they run",
+        "Legacy null values and unknown enum values are tolerated",
+        "Component re-renders keep the user's selections",
+        "Stable ids, not positions",
+        "Fail closed on missing evidence",
+        "No query or scan per row",
+        "Accessibility: errors tied to their control, per-row controls labelled, focus moved on removal",
+    ],
+    "account": None,
+    "notes_dir": None,
+    "hand_back": 350000,
+}
+
 
 def parser():
     p = argparse.ArgumentParser(prog="dev factory", description=__doc__, allow_abbrev=False,
@@ -1952,12 +1985,49 @@ def profile_path(common):
     return config / "dev-session-manager/factory" / (digest(str(common)) + ".json")
 
 
+def contract_settings(value):
+    """Return the effective delivery contract and where it came from, or (None, None)."""
+    if value is None:
+        return None, None
+    standard = json.loads(json.dumps(STANDARD_CONTRACT))
+    if value == "standard":
+        return standard, "standard"
+    if not isinstance(value, dict):
+        raise ValueError('contract must be "standard" or an object.')
+    unknown = sorted(value.keys() - STANDARD_CONTRACT.keys())
+    if unknown:
+        raise ValueError("Unknown contract key " + ", ".join(unknown) +
+                         ". Expected size_limit, report, bug_classes, account, notes_dir and hand_back.")
+    contract = {**standard, **value}
+
+    def labels(items, allow_empty):
+        return (isinstance(items, list) and (allow_empty or items) and
+                all(isinstance(x, str) and x.strip() and "\n" not in x for x in items))
+
+    for key in ("size_limit", "hand_back"):
+        if type(contract[key]) is not int or contract[key] < 1:
+            raise ValueError(f"contract {key} must be a positive integer.")
+    if not labels(contract["report"], False) or any(":" in x for x in contract["report"]):
+        raise ValueError("contract report must list proof labels without colons.")
+    if not labels(contract["bug_classes"], True):
+        raise ValueError("contract bug_classes must be a list of one-line strings.")
+    account = contract["account"]
+    if account is not None and not (isinstance(account, str) and
+                                    re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", account)):
+        raise ValueError("contract account must be a GitHub login.")
+    notes = contract["notes_dir"]
+    if notes is not None and not (isinstance(notes, str) and re.fullmatch(r"[\w.-]+(/[\w.-]+)*", notes)
+                                  and ".." not in notes.split("/")):
+        raise ValueError("contract notes_dir must be a folder relative to the checkout.")
+    return contract, "custom"
+
+
 def project(args, root, common, linked):
     tools = capabilities(root, common)
     grid = tools["owner"] == "agent-grid"
     profile = profile_path(common)
     defaults = {"workflow": [], "checks": {}, "linked_only": grid, "requires": [], "mode": "build",
-                "guarded_merge": False, "automation": None}
+                "guarded_merge": False, "automation": None, "contract": None}
     if args.action == "profile" and args.init:
         profile.parent.mkdir(parents=True, exist_ok=True)
         with profile.open("x") as f:
@@ -1966,7 +2036,7 @@ def project(args, root, common, linked):
         return
     data = json.loads(profile.read_text()) if profile.exists() else {}
     if not isinstance(data, dict) or data.keys() - defaults.keys():
-        raise ValueError("Invalid profile. Expected workflow, checks, requires, mode, guarded_merge, automation and linked_only.")
+        raise ValueError("Invalid profile. Expected workflow, checks, requires, mode, guarded_merge, automation, contract and linked_only.")
     settings = {**defaults, **data}
     if type(settings["guarded_merge"]) is not bool:
         raise ValueError("guarded_merge must be true or false.")
@@ -1998,6 +2068,7 @@ def project(args, root, common, linked):
                 auto[role] = ["codex", "exec", "--ephemeral", "--sandbox", sandbox, "-"]
             if not auto.get(role) or not strings(auto[role]):
                 raise ValueError("Set automation " + role + " to codex or a nonempty argument list.")
+    settings["contract"], settings["contract_source"] = contract_settings(settings["contract"])
     if args.action == "profile":
         print(profile)
         print(json.dumps(settings, indent=2))
@@ -2042,7 +2113,8 @@ def project(args, root, common, linked):
     report = dict(root=str(root), profile=str(profile), linked=linked, linked_only=settings["linked_only"],
                   guidance=guidance, missing=missing, configured=settings["configured"], checks=list(checks), warnings=warnings,
                   mode=settings["mode"], guarded_merge=settings["guarded_merge"],
-                  automation_jobs=auto["jobs"] if auto else 0, **tools)
+                  automation_jobs=auto["jobs"] if auto else 0, contract=settings["contract"],
+                  contract_source=settings["contract_source"], **tools)
     if args.json:
         print(json.dumps(report))
     else:
@@ -2057,8 +2129,21 @@ def project(args, root, common, linked):
             print("PR status via bin/guarded-merge --dry-run (on demand only)")
         print("Checks  ", ", ".join(checks) or "none configured")
         print("Automation", str(auto["jobs"]) + " configured slot(s)" if auto else "off")
+        print(contract_summary(settings["contract"], settings["contract_source"], data.get("contract")))
         for warning in warnings:
             print("!", warning)
+
+
+def contract_summary(contract, source, raw):
+    if not contract:
+        return 'Contract  off · set "contract": "standard" in the profile to opt in'
+    origin = "standard"
+    if source == "custom":
+        origin = "custom (" + (", ".join(sorted(raw)) or "no keys") + " over the standard)"
+    return safe_line(f"Contract  {origin} · size_limit {contract['size_limit']} · "
+                     f"{len(contract['report'])} proof labels · {len(contract['bug_classes'])} bug classes · "
+                     f"hand back at {contract['hand_back']} tokens · account {contract['account'] or 'not set'} · "
+                     f"notes {contract['notes_dir'] or 'not set'}")
 
 
 def project_signals(root, grid=False):
@@ -2496,12 +2581,73 @@ def render(db, task, report, guidance, settings, review, full=False, automated=F
     if lessons:
         steps += ["", "Reviewed project lessons"]
         steps.extend(f"- #{r[0]} {r[1]}" for r in lessons)
+    contract = settings.get("contract")
+    if contract:
+        steps += ["", contract_text(contract, task, mode, automated)]
     if automated:
         return "\n".join(steps)
-    steps += ["", "Return what changed, what you actually verified, remaining risks and the next step.",
-              "Stop before publishing or merging unless explicitly authorized."]
+    if contract and mode != "review":
+        steps += ["", "Return the FINAL MESSAGE above as text."]
+    else:
+        steps += ["", "Return what changed, what you actually verified, remaining risks and the next step."]
+    steps.append("Stop before publishing or merging unless explicitly authorized.")
     return "\n".join(steps)
 
+
+def notes_ignored(workspace, folder):
+    # Unknown counts as not ignored, so the folder stays unnamed.
+    try:
+        probe = subprocess.run(["git", "--no-optional-locks", "check-ignore", "-q", "--", folder + "/"],
+                               cwd=workspace, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def contract_text(contract, task, mode, automated=False):
+    """The delivery contract section of a brief. Automated and review briefs stay compact."""
+    lines = []
+    if not automated and mode != "review":
+        account = contract["account"]
+        gate = (f"confirm that gh api user --jq .login prints {account} before any gh write." if account else
+                "No account is configured. Ask the owner which GitHub login to use before any gh write.")
+        lines += ["Delivery contract (in order)",
+                  "1. Plan before code. Name each guidance file you opened and quote the passage you rely on.",
+                  "2. Write the failing test first. Run it and record the RED reason: why it fails, and why that is the right failure.",
+                  "3. Implement the smallest change that turns it green.",
+                  "4. Break each protected behaviour once, one mutation each, and record which test caught it.",
+                  "5. Verify on the real artifact (rendered page, exported file, terminal output) and read it. A green suite alone is not verification.",
+                  "6. Run the project checks.",
+                  "7. Get an independent review of the diff. Fix or answer each finding.",
+                  "8. Commit by path, one concern per commit, with no attribution trailers, co-author lines or session links.",
+                  "9. Check the GitHub account as its own step: " + gate,
+                  "10. Open a PR only when authorized, with a manual QA section a reviewer can reproduce (where, what to do, what a pass looks like), or no QA section when nothing can be tested by hand.",
+                  "11. Read the ticket or issue back, every comment included, before choosing a closing keyword, before merge and after.",
+                  f"12. Hand back with a handoff when done or near {contract['hand_back']} tokens of context.",
+                  f"Size limit  {contract['size_limit']} changed lines against the task base (advisory). "
+                  "Past it, split into ordered commits or stacked PRs by concern."]
+        notes = contract["notes_dir"]
+        if notes and notes_ignored(task["workspace"], notes):
+            lines.append(f"Private notes go in {notes}/, which Git ignores. Never name that folder, "
+                         "a path into it or its files in commit, PR, issue or review text.")
+        elif notes:
+            lines.append("The configured notes folder is not ignored by Git, so it is not named here. "
+                         "Keep private notes out of the repository until it is.")
+        lines.append("")
+    if contract["bug_classes"]:
+        lines.append("Bug-class checklist (answer each: applies, and how it is covered, or not applicable, and why)")
+        lines.extend(f"{i}. {name}" for i, name in enumerate(contract["bug_classes"], 1))
+    if mode == "review":
+        return "\n".join(lines)
+    lines += ["", "FINAL MESSAGE (return as text in exactly this shape; write n/a: <reason> where a proof does not apply)",
+              f"## Lane report ({safe_line(task['goal'])[:80]}, <date>)", "### Outcome", "<branch, commits, check results>", "### Proof"]
+    lines.extend(f"- {label}: <evidence>" for label in contract["report"])
+    lines.append("### Bug-class checklist")
+    if contract["bug_classes"]:
+        lines.append("<one numbered line per class above: N. class: applies, how | not applicable, because>")
+    for heading in REPORT_HEADINGS[3:]:
+        lines += ["### " + heading, "<…>"]
+    return "\n".join(lines)
 
 def save_brief(directory, text):
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".md", delete=False) as out:
@@ -2608,8 +2754,11 @@ def revision(root):
 def recipe(settings):
     auto = settings["automation"]
     adapters = [auto["build"], auto["review"]] if auto else None
-    return digest(json.dumps([adapters, list(settings["checks"].items()),
-                              settings["workflow"], settings["requires"], settings["mode"]]))
+    inputs = [adapters, list(settings["checks"].items()), settings["workflow"], settings["requires"], settings["mode"]]
+    # Profiles from before the contract keep their saved steps current.
+    if settings.get("contract"):
+        inputs.append(settings["contract"])
+    return digest(json.dumps(inputs))
 
 
 def last_step(db, task):
@@ -3812,7 +3961,10 @@ def main():
                 raise ValueError("Task or workspace changed after confirmation. No brief sent.")
             return deliver(db, directory, task, report["head"], text, request, original_mask)
         if args.stats:
+            contract = settings["contract"]
+            section = contract_text(contract, task, "review" if args.review else task["mode"]) if contract else ""
             print(json.dumps(dict(bytes=len(text.encode())+1, full_bytes=len(complete.encode())+1,
+                                  contract_bytes=len(section.encode()),
                                   omitted_checks=0 if text == complete else len(report["checks"])-len({r["name"] for r in report["checks"]}),
                                   omitted_handoffs=0 if text == complete else max(0, len(report["handoffs"])-1))))
             return
