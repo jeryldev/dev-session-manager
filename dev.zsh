@@ -1876,6 +1876,7 @@ def parser():
     setup.description = ("Review detected tools and checks. Approval saves one profile for this clone "
                          "and its linked worktrees. It never starts a job or replaces an existing profile.")
     setup.add_argument("--manual", action="store_true", help="suggest checks without enabling agent execution")
+    setup.add_argument("--contract", action="store_true", help="also propose the standard delivery contract")
     decision = setup.add_mutually_exclusive_group()
     decision.add_argument("--json", action="store_true", help="print a proposal without prompting")
     decision.add_argument("--preview", action="store_true", help="show the proposed settings without prompting")
@@ -2217,7 +2218,7 @@ def local_tests(files, learning):
     return candidates[0] if len(candidates) == 1 else (stack or "Unknown", [], [])
 
 
-def onboarding_plan(root, common, manual):
+def onboarding_plan(root, common, manual, contract=False):
     import shutil
     profile = profile_path(common)
     if profile.exists() or profile.is_symlink():
@@ -2277,6 +2278,8 @@ def onboarding_plan(root, common, manual):
             automation = {"jobs": 2, "build": "codex", "review": "codex"}
     proposal = dict(mode="teach" if learning else "build", workflow=[], checks=checks, requires=required,
                     linked_only=grid, guarded_merge=guard, automation=automation)
+    if contract:
+        proposal["contract"] = "standard"
     plan = dict(state="proposed", root=str(root), profile=str(profile), stack=stack, guidance=guidance,
                 owner=settings["owner"], harness=settings["harness"], rcl=settings["rcl"],
                 tools=[name for name in tools if tools[name]], reasons=reasons, proposal=proposal)
@@ -2304,13 +2307,19 @@ def setup_text(plan):
         lines.append(f"On run  Codex build → checks → fresh read-only Codex review · {s['automation']['jobs']} slots")
     else:
         lines.append("Automation off")
+    if s.get("contract"):
+        c = STANDARD_CONTRACT
+        lines.append(f"Contract  standard · plan, RED and proof report · {len(c['bug_classes'])} bug classes · "
+                     f"{c['size_limit']}-line advisory size limit")
+    else:
+        lines.append("Contract  off · opt in with c, or --contract")
     lines += ["Approve only trusted projects. Later runs can execute project code.",
               "Save for this clone and its worktrees. No checks or agents start now."]
     return safe_lines(lines)
 
 
-def save_setup(root, common, manual, approval):
-    plan = onboarding_plan(root, common, manual)
+def save_setup(root, common, manual, approval, contract=False):
+    plan = onboarding_plan(root, common, manual, contract)
     if plan["state"] == "configured":
         raise ValueError("Profile already exists. Nothing overwritten.")
     if plan["approval"] != approval:
@@ -2327,9 +2336,10 @@ def save_setup(root, common, manual, approval):
 
 def onboard(args, root, common):
     manual = getattr(args, "manual", False)
+    contract = getattr(args, "contract", False)
     if getattr(args, "approve", None) is not None:
-        return save_setup(root, common, manual, args.approve)
-    plan = onboarding_plan(root, common, manual)
+        return save_setup(root, common, manual, args.approve, contract)
+    plan = onboarding_plan(root, common, manual, contract)
     if getattr(args, "json", False):
         print(json.dumps(plan))
         return
@@ -2338,16 +2348,21 @@ def onboard(args, root, common):
         return
     preview = getattr(args, "preview", False) or getattr(args, "dry_run", False)
     if not preview and sys.stdin.isatty() and sys.stdout.isatty():
+        # The contract is its own answer, so the default stays a plain profile.
+        question = "Save this profile? [y/N] " if contract else "Save this profile? [y/N, c with the delivery contract] "
         try:
-            answer = input("Save this profile? [y/N] ").strip().lower()
+            answer = input(question).strip().lower()
         except (EOFError, KeyboardInterrupt):
             answer = ""
         if answer in ("y", "yes"):
-            save_setup(root, common, manual, plan["approval"])
+            save_setup(root, common, manual, plan["approval"], contract)
+        elif answer == "c" and not contract:
+            plan = onboarding_plan(root, common, manual, True)
+            save_setup(root, common, manual, plan["approval"], True)
         else:
             print("Cancelled. Nothing saved.")
     else:
-        flag = " --manual" if manual else ""
+        flag = (" --manual" if manual else "") + (" --contract" if contract else "")
         print(f"To save: dev factory onboard{flag} --approve {plan['approval']}")
     if args.action == "run" and not preview:
         print("No run started. Use dev factory run after setup.")
@@ -3576,7 +3591,7 @@ def board_ui(screen, args):
                 "RECENT TASKS   ·   last recorded checks", blue)
             for i, line in enumerate(lines[offset:offset+capacity]):
                 put(3+i, 1, line)
-            actions = "y save   m manual   Esc cancel   J/K scroll" if view == "Setup" else "J/K scroll   Esc return   q quit"
+            actions = "y save   m manual   c contract   Esc cancel   J/K scroll" if view == "Setup" else "J/K scroll   Esc return   q quit"
             put(height-1, 1, actions, blue)
             screen.refresh()
             return offset, capacity
@@ -3735,8 +3750,11 @@ def board_ui(screen, args):
             return "Workspace or checks changed. Try again."
         return foreground(row, ["check", choice], choice)
 
-    def setup_preview(row, manual):
-        output = board_command(row, "factory", "onboard", "--json", *(["--manual"] if manual else []))
+    def setup_flags():
+        return (["--manual"] if manual else []) + (["--contract"] if contract else [])
+
+    def setup_preview(row):
+        output = board_command(row, "factory", "onboard", "--json", *setup_flags())
         try:
             return json.loads(output)
         except ValueError:
@@ -3777,7 +3795,7 @@ def board_ui(screen, args):
             return None
 
     all_rows, selected_id, query = [], None, ""
-    setup_plan, manual = None, False
+    setup_plan, manual, contract = None, False, False
     view, detail, scroll = "Summary", "", 0
     attention, notice, next_read = args.attention, "", 0
     pool = ThreadPoolExecutor(max_workers=1)
@@ -3824,7 +3842,7 @@ def board_ui(screen, args):
                 if key in ("\x1b", "n"):
                     view, scroll = "Summary", 0
                     continue
-                if key not in ("y", "m") or not isinstance(position, tuple):
+                if key not in ("y", "m", "c") or not isinstance(position, tuple):
                     continue
             if key == "R":
                 detail = recent_text(recent_tasks())
@@ -3865,6 +3883,7 @@ N                Detailed task with playbook and risk
 s                Send its brief to an agent
 r                Request read-only review
 o                Review project setup and save once for all worktrees
+                 (in setup: y save, m manual, c add the delivery contract)
 x                Confirm a local build, checks and fresh review, or resume
 h                Record a handoff
 v                Run a configured check
@@ -3934,10 +3953,16 @@ q                Quit"""
                             notice = "Workspace changed. Preview setup again."
                         else:
                             notice = board_command(row, "factory", "onboard", "--approve",
-                                                   setup_plan["approval"], *(["--manual"] if manual else []))
-                    elif key == "o" or (key == "x" and row.get("setup_needed")) or (key == "m" and view == "Setup"):
-                        manual = key == "m"
-                        setup_plan = setup_preview(row, manual)
+                                                   setup_plan["approval"], *setup_flags())
+                    elif key == "o" or (key == "x" and row.get("setup_needed")) or (key in ("m", "c") and view == "Setup"):
+                        # o starts plain; m and c each add their option to the preview shown.
+                        if key == "m":
+                            manual = True
+                        elif key == "c":
+                            contract = True
+                        else:
+                            manual = contract = False
+                        setup_plan = setup_preview(row)
                         if setup_plan["state"] == "configured":
                             notice = setup_text(setup_plan)
                         else:
@@ -3947,7 +3972,7 @@ q                Quit"""
                         notice = automate(row)
                     elif key != " ":
                         continue
-                    if key in ("n", "N", "+", "t", "s", "r", "h", "v", "x", "o", "y", "m", " "):
+                    if key in ("n", "N", "+", "t", "s", "r", "h", "v", "x", "o", "y", "m", "c", " "):
                         # Never display a success message with the old selection
                         # or let a poll started before the action undo this refresh.
                         if pending:
@@ -4192,7 +4217,7 @@ dev() {
             echo -e "  ${BLUE}dev config list${NC}    Settings, and where each comes from"
             echo -e "  ${BLUE}dev config set <k> <v>${NC}  Change a setting (also: get <k>, unset <k>, path)"
             echo -e "  ${BLUE}dev board${NC}          All open grids, task diffs and checks (--attention --once --json)"
-            echo -e "  ${BLUE}dev factory onboard${NC} Review one-time project setup (--preview or --manual)"
+            echo -e "  ${BLUE}dev factory onboard${NC} Review one-time project setup (--preview, --manual or --contract)"
             echo -e "  ${BLUE}dev factory report --check <f>${NC} Check a lane report against the delivery contract (--json)"
             echo -e "  ${BLUE}dev factory --help${NC}  Queue tasks, run checks, resume work and review results"
             echo -e "  ${BLUE}dev agent status${NC}   Each tab's agent (working, idle, waiting, dead) and conversation (--json)"

@@ -344,3 +344,53 @@ assert (s["added"],s["deleted"],s["changed"])==(1,0,1), s'
     [ "$status" -eq 0 ]
     [[ "$output" == *'"size": null'* ]]
 }
+
+@test "onboarding adds the standard contract only when asked and doctor shows its source" {
+    printf '#!/bin/sh\nexit 0\n' >"$BATS_TEST_TMPDIR/stub-bin/bats"
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/bats"
+    mkdir tests && touch tests/a.bats && git add tests && git commit -qm t
+    factory onboard --json
+    printf '%s' "$output" | python3 -c 'import json,sys; assert "contract" not in json.load(sys.stdin)["proposal"]'
+    plain="$(printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["approval"])')"
+    factory onboard --preview --contract
+    [[ "$output" == *"Contract  standard"* ]]
+    factory onboard --json --contract
+    id="$(printf '%s' "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["proposal"]["contract"]=="standard"; print(d["approval"])')"
+    [ "$id" != "$plain" ]
+    factory onboard --approve "$plain" --contract
+    [ "$status" -ne 0 ]
+    [ ! -e "$PROFILE" ]
+    factory onboard --approve "$id" --contract
+    [ "$status" -eq 0 ]
+    grep -F '"contract": "standard"' "$PROFILE"
+    factory doctor
+    [[ "$output" == *"Contract  standard"* && "$output" == *"600"* ]]
+    factory doctor --json
+    printf '%s' "$output" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+assert d["contract_source"]=="standard" and d["contract"]["size_limit"]==600 and len(d["contract"]["bug_classes"])==18, d'
+    use_profile '{"contract":{"size_limit":400,"account":"octo-dev"}}'
+    factory doctor
+    [[ "$output" == *"Contract  custom"* && "$output" == *"size_limit"* && "$output" == *"400"* && "$output" == *"octo-dev"* ]]
+}
+
+@test "the interactive setup saves the contract only on its own answer" {
+    printf '#!/bin/sh\nexit 0\n' >"$BATS_TEST_TMPDIR/stub-bin/bats"
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/bats"
+    mkdir tests && touch tests/a.bats && git add tests && git commit -qm t
+    local pane i
+    pane="$(tmux new-session -d -P -F '#{pane_id}' -x 160 -y 30 -c "$REPO" -s setup "zsh '$DEV' factory onboard; echo setup-done; exec sleep 120")"
+    for i in $(seq 1 100); do
+        tmux capture-pane -p -t "$pane" | grep -Fq 'Save this profile?' && break
+        sleep .1
+    done
+    tmux capture-pane -p -t "$pane" | grep -F 'c with the delivery contract'
+    tmux send-keys -t "$pane" c Enter
+    for i in $(seq 1 100); do
+        tmux capture-pane -p -t "$pane" | grep -Fq setup-done && break
+        sleep .1
+    done
+    tmux capture-pane -p -t "$pane" | grep -F 'Profile saved'
+    grep -F '"contract": "standard"' "$PROFILE"
+}
