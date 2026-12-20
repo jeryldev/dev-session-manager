@@ -27,7 +27,7 @@ if F is already in use.
 | `J` / `K`, Page Down / Up | Scroll details one line or page |
 | `h` | Append a handoff to this task |
 | `s`, `r` | Confirm sending the task or a read-only review request to the selected agent |
-| `o` | Review project setup. Choose `m` for manual checks, `y` to save or Esc to cancel |
+| `o` | Review project setup. Choose `m` for manual checks, `c` to add the [delivery contract](#delivery-contract), `y` to save or Esc to cancel |
 | `x` | Confirm a configured foreground run or continue a ready checkpoint in this workspace |
 | `v` | Choose a named profile check, confirm it, inspect its output and return with Enter |
 | Space, `?`, `q` | Refresh, show help, quit |
@@ -38,11 +38,14 @@ commits, staged edits and unstaged edits. Without a task it compares against HEA
 Untracked entries appear by name. Each section stops at 256 KiB. Changes already in
 the working tree when you started the task can appear in the diff.
 
+With a delivery contract the summary also shows changed lines since the task's
+starting commit and the size limit, and flags a lane over it.
+
 Attention includes agent questions, unreadable screens, high context use, missing
 workspaces, Git errors, upstream lag, failed, stale or incomplete checks, missing
-configured results and setup issues. `dev board --attention --once` prints a snapshot.
-`dev board --json` emits an array of workspace summaries, including task goals and
-acceptance criteria. It omits handoff notes, check arguments and screen contents.
+configured results, setup issues and, with a contract, a lane over its size limit. `dev board --attention --once` prints a snapshot, with changed and allowed lines on any lane over its size limit.
+`dev board --json` emits an array of workspace summaries, including task goals,
+acceptance criteria and, for a task under a contract, its `size`. It omits handoff notes, check arguments and screen contents.
 
 The quick path uses the selected tool. Sending a saved task with `s` or `r`
 offers the configured tool plus Claude, Codex, Kimi and agy for a new agent.
@@ -92,6 +95,7 @@ only saves configuration. Start a task separately.
 dev factory onboard --preview   # inspect without prompting
 dev factory onboard             # review and confirm in a terminal
 dev factory onboard --manual    # keep checks, leave agent execution off
+dev factory onboard --contract  # also propose the standard delivery contract
 dev factory doctor              # see the effective project settings
 ```
 
@@ -140,7 +144,9 @@ automated execution. Review the profile again if the project's process changes.
 `dev factory onboard --json` returns a proposal and an approval ID, or the
 configured state if a profile already exists. After review, use
 `dev factory onboard --approve ID` in the same checkout. Include `--manual`
-on both commands for a manual plan. A changed branch, proposal, detected tools
+on both commands for a manual plan, and `--contract` on both to add the
+standard delivery contract. In the terminal prompt, answer `c` instead of `y`
+to save the profile with the contract. The plain answer never adds it. A changed branch, proposal, detected tools
 or inspected manifest can invalidate the ID. Preview again if that happens.
 Piping `yes` cannot authorize setup.
 
@@ -396,6 +402,78 @@ cannot register a check by itself. `doctor` is read-only. Its optional `--claude
 references to retired review roles and direct compilation in the Elixir Stop hook. Its
 warnings are pattern matches. Review the actual instructions before changing any hook.
 
+## Delivery contract
+
+A contract carries one way of delivering work into every brief for this clone:
+the steps, a bug-class checklist, an advisory size limit and the exact shape of
+the final report. It is off until you opt in. A profile without `contract`
+behaves as before. Add the built-in standard to the profile:
+
+```json
+"contract": "standard"
+```
+
+Or start from the standard and override any of its keys. The
+[contract example](../examples/factory/contract.json) changes four of them.
+
+| Key | Standard | Meaning |
+|---|---|---|
+| `size_limit` | 600 | Changed lines since the task's starting commit. Advisory, never blocking |
+| `report` | Plan, RED, Mutations, Property tests, Verification, Test compile or Build, Checks, Review, Read-back | Proof labels the final report must fill in |
+| `bug_classes` | 18 classes | The checklist every report answers, one numbered line each |
+| `account` | none | The GitHub login to confirm before any `gh` write. DSM never guesses it from Git config |
+| `notes_dir` | none | A private notes folder. Named in a brief only when Git ignores it |
+| `hand_back` | 350000 | Context tokens at which a lane hands back with a handoff |
+
+Unknown keys and wrong types are refused with the key named. `doctor` shows the
+effective contract and whether it is the standard or a custom one.
+
+With a contract, a build brief lists the delivery steps in order: plan before
+code, naming and quoting each guidance file; the failing test first with its
+RED reason; the implementation; one mutation per protected behaviour; a check
+of the real artifact; the project checks; an independent review; commits by
+path with no attribution trailers; the account check as its own step; a PR
+with a reproducible manual QA section or none; reading the ticket or issue back
+before the closing keyword, before merge and after; and the hand-back budget.
+Then come the checklist, the size limit and the final message template.
+A review brief gets the checklist only. An automated build brief gets the
+checklist and the template only. `brief --stats` reports `contract_bytes`.
+
+DSM writes no commit, PR or issue text and never posts. The brief tells the
+agent never to name the notes folder in that text.
+
+### Check a lane report
+
+```sh
+dev factory report --check lane-report.md
+dev factory report --check lane-report.md --json
+```
+
+The last `## Lane report` heading starts the report. Without one the whole
+file is checked. Every heading must be present: Outcome, Proof, Bug-class
+checklist, What changed, Owner questions and Open items. Every proof label
+needs a one-line value such as `- RED: the total test failed with 100 != 101`.
+`n/a: <reason>` is allowed. A bare `n/a`, an empty value or an unfilled
+`<placeholder>` is a gap. Every bug class needs a numbered line that says
+`applies`, `does not apply` or `not applicable` and gives a reason. A bare `n/a` does not count. A complete report prints `REPORT OK` and exits 0.
+Otherwise each gap prints one `MISSING` line and the command exits 6.
+
+When the branch has a task, each result is recorded with the task: the report's
+digest, the outcome and the names of the gaps. The report text is not stored.
+`dev factory status` shows the latest result.
+
+### Size signal
+
+`dev factory status` compares the working tree with the task's starting
+commit. The board does the same for tasks in a clone with a contract. Committed, staged and unstaged lines come from one
+`git diff --numstat`. Untracked files count by line when they are text: links,
+binaries and files over 8 MiB add nothing. One reading stops after 2,000 untracked
+files or 16 MiB, and then reports the count as a lower bound (`truncated`). Listing untracked files runs only
+when the tree has changes, and nothing runs for an unchanged clean task.
+`status --json` and `board --json` include `size` with `added`, `deleted`,
+`untracked`, `changed`, `limit`, `over` and `truncated`. Without a contract `limit` is null
+and nothing is flagged.
+
 ## Turn a mistake into practice
 
 ```sh
@@ -452,7 +530,8 @@ Task notes and exercises are local plaintext. Keep secrets out of them. Check re
 include the name, time, HEAD, command digest and exit status, without command output or
 raw argument lists. Profile commands themselves are plain JSON. No transcripts are imported.
 Automation also records the step, timestamp, executable name, fingerprints,
-state, brief failure details and requested changes. Keep sensitive data out
+state, brief failure details and requested changes. A report check records its
+digest, outcome and gap names, never the report text. Keep sensitive data out
 of reviewer findings. The terminal and providers may have separate logging.
 
 ## When setup fails

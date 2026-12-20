@@ -1,0 +1,18 @@
+{
+  "linked_only": false,
+  "requires": ["dev.zsh", "tests/test_helper.bash"],
+  "checks": {
+    "syntax": ["zsh", "-n", "dev.zsh"],
+    "factory": ["bats", "tests/factory.bats"]
+  },
+  "contract": {
+    "size_limit": 400,
+    "account": "your-github-login",
+    "notes_dir": ".notes",
+    "bug_classes": [
+      "Inputs normalise case, whitespace and ids",
+      "Fail closed on missing evidence",
+      "No query or scan per row"
+    ]
+  }
+}

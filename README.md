@@ -142,8 +142,8 @@ after closing tmux.
 Press **prefix + F**, select a workspace and press `o` for [one-time setup](docs/factory.md#one-time-project-setup).
 DSM detects project tools, test entry points and existing workflow owners locally.
 Review the commands, then press `y` to save for this clone and its linked worktrees.
-Press `m` first for manual checks only, or Esc to cancel. The CLI equivalent
-is `dev factory onboard`. Saving never starts a job.
+Press `m` first for manual checks only, `c` to add the delivery contract, or
+Esc to cancel. The CLI equivalent is `dev factory onboard`. Saving never starts a job.
 
 With an [automation profile](docs/factory.md#supervised-execution), press
 `n`, enter the goal, choose `l`, then press `x` and confirm. A fresh builder
@@ -161,6 +161,17 @@ dev factory run --lane ../totals --lane ../export --lane ../handover --dry-run
 The profile limits concurrent lanes. No daemon, automatic paid retry, PR
 submission or merge is involved. Agent Grid, Harness and RCL projects keep
 their existing workflows.
+
+### Carry a delivery practice to every project
+
+Add `"contract": "standard"` to a clone's profile to opt in to a
+[delivery contract](docs/factory.md#delivery-contract). Briefs then carry the
+ordered steps from plan to read-back, an 18-item bug-class checklist and a
+final report template. `dev factory report --check FILE` checks a lane's final
+report and exits 6 with a `MISSING` line per gap. `dev factory status` and the
+board then show changed lines since the task started and flag a lane past the
+advisory size limit (600 by default). Nothing is posted, merged or reviewed
+for you.
 
 ### Carry a task between tools
 
