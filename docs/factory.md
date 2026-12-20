@@ -426,6 +426,11 @@ a successful exit after its last failure for that name. A planned red test count
 too. Compare causes before drawing conclusions. A repeated name can cover different commands.
 `doctor`, `status` and `retro` accept `--json`.
 
+An empty report means DSM has no recorded results for that scope. It does
+not tell you whether a project controller has already reviewed a merge.
+The [retrospective proposal](plans/2026-12-19-retrospectives.md) describes
+future support for reconciling those records and measuring improvements.
+
 ## Evidence and storage
 
 A passing check is tied to a clean Git HEAD before and after execution. A change of branch

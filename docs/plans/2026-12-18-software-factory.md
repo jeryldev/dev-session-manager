@@ -2,6 +2,8 @@
 
 The [factory guide](../factory.md) describes the implemented local workflow.
 The numbered sections record progress and remaining work.
+The [follow-up roadmap](2026-12-19-agentic-factory-roadmap.md) covers
+per-merge retrospectives, delivery standards and how to evaluate changes.
 
 ## What to use today
 
