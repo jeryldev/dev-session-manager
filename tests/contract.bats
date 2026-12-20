@@ -269,3 +269,78 @@ assert d["ok"] is False and len(d["missing"])==7 and {"kind","item","reason"}<=s
     [ "$(grep -c '^MISSING' <<<"$output")" -eq 1 ]
     grep -E '^MISSING +bug-class +3' <<<"$output"
 }
+
+@test "size counts committed, staged, unstaged and untracked text lines against the limit" {
+    use_profile '{"contract":{"size_limit":10}}'
+    printf 'a\nb\nc\n' >tracked.txt
+    git add tracked.txt && git commit -qm base
+    begin_task
+    factory status --json
+    printf '%s' "$output" | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["size"]
+assert s=={"added":0,"deleted":0,"untracked":0,"changed":0,"limit":10,"over":False,"truncated":False}, s'
+    printf 'one\ntwo\n' >committed.txt && git add committed.txt && git commit -qm c
+    printf 'x\n' >>tracked.txt && git add tracked.txt
+    printf 'a\nB\nc\nx\n' >tracked.txt
+    printf 'u1\nu2\nu3\nu4\nu5' >new.txt
+    printf '\0\1\2binary\n\n\n' >blob.bin
+    factory status --json
+    printf '%s' "$output" | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["size"]
+assert s=={"added":4,"deleted":1,"untracked":5,"changed":10,"limit":10,"over":False,"truncated":False}, s'
+    factory status
+    [[ "$output" == *"10 changed lines"* && "$output" != *"over size limit"* ]]
+    printf '\nu6' >>new.txt
+    factory status
+    [[ "$output" == *"11 changed lines"* && "$output" == *"over size limit"* ]]
+}
+
+@test "without a contract size is shown but never flagged" {
+    begin_task
+    seq 1 700 >big.txt
+    factory status --json
+    printf '%s' "$output" | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["size"]
+assert s["changed"]==700 and s["limit"] is None and s["over"] is False, s'
+    factory status
+    [[ "$output" != *"over size limit"* ]]
+}
+
+@test "the board reports size numbers and flags an oversized lane for attention" {
+    export SHELL=/bin/sh TERM=xterm-256color
+    use_profile '{"contract":{"size_limit":5}}'
+    git worktree add -q -b feat "$CODE/lane"
+    run_grid "$REPO"
+    (cd "$CODE/lane" && zsh "$DEV" factory begin 'Grow the export' --accept 'Rows match')
+    seq 1 6 >"$CODE/lane/rows.txt"
+    run zsh -c 'cd "$1" && zsh "$2" factory board --json' _ "$HOME" "$DEV"
+    [ "$status" -eq 0 ]
+    printf '%s' "$output" | python3 -c '
+import json,sys
+rows=json.load(sys.stdin)
+r=next(x for x in rows if x["branch"]=="feat")
+assert r["size"]["changed"]==6 and r["size"]["over"] is True and r["attention"]=="size", r
+assert all("size" not in x or x["size"]["changed"]==0 for x in rows if x["branch"]!="feat")'
+    run zsh -c 'cd "$1" && zsh "$2" factory board --attention --once' _ "$HOME" "$DEV"
+    [[ "$output" == *"Grow the export"* && "$output" == *"6/5 lines over size limit"* ]]
+}
+
+@test "renames count their edits and a bad base leaves status readable" {
+    seq 1 20 >moved.txt && git add moved.txt && git commit -qm base
+    use_profile '{"contract":"standard"}'
+    begin_task
+    git mv moved.txt renamed.txt
+    echo extra >>renamed.txt
+    factory status --json
+    printf '%s' "$output" | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["size"]
+assert (s["added"],s["deleted"],s["changed"])==(1,0,1), s'
+    python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE tasks SET base=?",("0"*40,)); c.commit()' "$(find "$XDG_STATE_HOME" -name tasks.sqlite3)"
+    factory status --json
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"size": null'* ]]
+}

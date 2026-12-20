@@ -2739,6 +2739,72 @@ def last_report(db, task):
     return dict(row, ok=bool(row["ok"]), gaps=json.loads(row["gaps"]))
 
 
+def untracked_lines(path):
+    """Lines and bytes read. Links, directories, binaries and files over 8 MiB add nothing."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
+        return 0, 0
+    data = path.read_bytes()
+    if b"\0" in data[:8000]:
+        return 0, len(data)
+    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0), len(data)
+
+
+def change_size(workspace, base, contract, head, dirty):
+    """Changed lines since the task base: committed, staged, unstaged and untracked text."""
+    added = deleted = untracked = 0
+    truncated = False
+    if head != base or dirty:
+        # The working tree against the base covers commits, the index and edits in one call.
+        out = subprocess.run(["git", "--no-optional-locks", "diff", "--numstat", "-z", "--no-ext-diff",
+                              "--no-textconv", base, "--"], cwd=workspace, capture_output=True, timeout=10)
+        if out.returncode:
+            return None
+        fields = iter(os.fsdecode(out.stdout).split("\0"))
+        for field in fields:
+            if field.count("\t") < 2:
+                continue
+            plus, minus, name = field.split("\t", 2)
+            if not name:  # a rename names its old and new paths in the next two fields
+                next(fields, None), next(fields, None)
+            added += int(plus) if plus.isdigit() else 0
+            deleted += int(minus) if minus.isdigit() else 0
+    if dirty:
+        names = subprocess.run(["git", "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z"],
+                               cwd=workspace, capture_output=True, timeout=10)
+        if names.returncode:
+            return None
+        files, budget = UNTRACKED_LIMIT
+        for count, name in enumerate(filter(None, os.fsdecode(names.stdout).split("\0"))):
+            if count >= files or budget <= 0:
+                truncated = True  # changed is then a lower bound
+                break
+            try:
+                lines, read = untracked_lines(Path(workspace) / name)
+            except OSError:
+                continue
+            untracked += lines
+            budget -= read
+    limit = contract["size_limit"] if contract else None
+    changed = added + deleted + untracked
+    return dict(added=added, deleted=deleted, untracked=untracked, changed=changed, limit=limit,
+                over=limit is not None and changed > limit, truncated=truncated)
+
+
+def safe_size(*args):
+    try:
+        return change_size(*args)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def size_text(size, base):
+    text = (f"Size  {'at least ' if size['truncated'] else ''}{size['changed']} changed lines (+{size['added']} -{size['deleted']}, "
+            f"{size['untracked']} untracked) since {base[:10]}")
+    if size["limit"] is not None:
+        text += f" · limit {size['limit']}" + (" · over size limit, split by concern" if size["over"] else "")
+    return text
+
+
 def save_brief(directory, text):
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".md", delete=False) as out:
         print(text, file=out)
@@ -3265,6 +3331,12 @@ def board_task(args, row):
             row.update(goal=task["goal"], acceptance=task["acceptance"], task=task["id"],
                        mode=task["mode"], risk=task["risk"], kind=dict(task).get("kind", "general"),
                        base=task["base"], results=data["results"], delivery=data["delivery"])
+            # The row's change count is from the same refresh. None means unknown, so look.
+            # Refreshes pay for the size reading only where a contract asks for it.
+            size = settings["contract"] and safe_size(str(root), task["base"], settings["contract"],
+                                                      row["head"], row["dirty"] != 0)
+            if size:
+                row["size"] = size
 
 
 def board_rows(args, target=None):
@@ -3297,7 +3369,8 @@ def board_rows(args, target=None):
             issue = execution
         elif execution == "running" and issue in ("missing", "incomplete"):
             issue = ""
-        row["attention"] = reason or issue or ("unconfirmed" if waiting else "setup" if row["blocked"] else None)
+        row["attention"] = (reason or issue or ("unconfirmed" if waiting else "setup" if row["blocked"] else None)
+                            or ("size" if row.get("size", {}).get("over") else None))
         rows.append(row)
     return sorted(rows, key=lambda r: (r["project"].casefold(), r["session"], r["tab"]))
 
@@ -3319,8 +3392,11 @@ def board(args):
             return
         for row in rows:
             run = "{step} · {state}  ".format(**row["execution"]) if "execution" in row else ""
+            # A higher-priority attention reason must not hide an oversized lane.
+            size = row.get("size") or {}
+            over = f"  {size['changed']}/{size['limit']} lines over size limit" if size.get("over") else ""
             print(safe_line("{project}  {tab} {branch}  {tool} {agent}  {goal}  ".format(**row) + run
-                            + (row["attention"] or "·")))
+                            + (row["attention"] or "·") + over))
         if not rows:
             print("No matching workspaces." if args.attention else "No open grids. Run dev grid in a repository.")
         return
@@ -3464,6 +3540,8 @@ def board_ui(screen, args):
             text.append(f"+{r['ahead']} / -{r['behind']}  vs  {r['upstream']}")
         if r["ctx"] is not None:
             text.append(f"Context {r['ctx']}%")
+        if r.get("size"):
+            text.append(size_text(r["size"], r["base"]))
         text += ["", "LOCAL CHECKS"]
         text += [f"{k}   {v}" for k,v in r["results"].items()] or ["No results recorded"]
         if not r["goal"]:
@@ -3769,6 +3847,7 @@ g/G              First or last
 !                Only workspaces needing attention
 Enter            Visit this tmux workspace
 Space            Reload all projects
+                 The summary shows changed lines since task start and any size limit
 Esc              Clear filters and return to summary
 
 INSPECT
@@ -4024,6 +4103,8 @@ def main():
         report = evidence(db, task, settings["checks"])
         if action == "status":
             report["execution"] = execution_status(db, task, settings)
+            report["size"] = safe_size(task["workspace"], task["base"], settings["contract"],
+                                       report["head"], report["dirty"])
             report["report"] = last_report(db, task["id"])
             if args.json:
                 print(json.dumps(report))
@@ -4036,6 +4117,8 @@ def main():
                     print("Brief", report["delivery"]["state"], "·", report["delivery"]["tool"])
                 for name, result in report["results"].items():
                     print(f"  {name}  {result}")
+                if report["size"]:
+                    print(size_text(report["size"], task["base"]))
                 if last := report["report"]:
                     print("Report OK" if last["ok"] else f"Report incomplete · {last['missing']} missing",
                           "·", time.strftime("%Y-%m-%d %H:%M", time.localtime(last["recorded"])))
