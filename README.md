@@ -170,8 +170,10 @@ ordered steps from plan to read-back, an 18-item bug-class checklist and a
 final report template. `dev factory report --check FILE` checks a lane's final
 report and exits 6 with a `MISSING` line per gap. `dev factory status` and the
 board then show changed lines since the task started and flag a lane past the
-advisory size limit (600 by default). Nothing is posted, merged or reviewed
-for you.
+advisory size limit (600 by default). With `"account"` set in the contract,
+`dev factory account` reads the signed-in GitHub login once and exits 0 only
+when it matches, so a lane can run it as its own step right before each `gh`
+write. Nothing is posted, merged or reviewed for you.
 
 ### Carry a task between tools
 

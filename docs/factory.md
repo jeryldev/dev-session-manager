@@ -43,9 +43,9 @@ starting commit and the size limit, and flags a lane over it.
 
 Attention includes agent questions, unreadable screens, high context use, missing
 workspaces, Git errors, upstream lag, failed, stale or incomplete checks, missing
-configured results, setup issues and, with a contract, a lane over its size limit. `dev board --attention --once` prints a snapshot, with changed and allowed lines on any lane over its size limit.
+configured results, setup issues and, with a contract, a failed or mismatched account check and a lane over its size limit. `dev board --attention --once` prints a snapshot, with changed and allowed lines on any lane over its size limit.
 `dev board --json` emits an array of workspace summaries, including task goals,
-acceptance criteria and, for a task under a contract, its `size`. It omits handoff notes, check arguments and screen contents.
+acceptance criteria and, for a task under a contract, its `size` and latest `account` check. It omits handoff notes, check arguments and screen contents.
 
 The quick path uses the selected tool. Sending a saved task with `s` or `r`
 offers the configured tool plus Claude, Codex, Kimi and agy for a new agent.
@@ -432,7 +432,8 @@ With a contract, a build brief lists the delivery steps in order: plan before
 code, naming and quoting each guidance file; the failing test first with its
 RED reason; the implementation; one mutation per protected behaviour; a check
 of the real artifact; the project checks; an independent review; commits by
-path with no attribution trailers; the account check as its own step; a PR
+path with no attribution trailers; the account check as its own step, which names
+`dev factory account` when the contract sets an account; a PR
 with a reproducible manual QA section or none; reading the ticket or issue back
 before the closing keyword, before merge and after; and the hand-back budget.
 Then come the checklist, the size limit and the final message template.
@@ -461,6 +462,34 @@ Otherwise each gap prints one `MISSING` line and the command exits 6.
 When the branch has a task, each result is recorded with the task: the report's
 digest, the outcome and the names of the gaps. The report text is not stored.
 `dev factory status` shows the latest result.
+
+### Check the GitHub account
+
+```sh
+dev factory account
+dev factory account --json
+```
+
+Set `"account"` in the contract to the GitHub login that should make every
+`gh` write. The command runs one read, `gh api user --jq .login`, with the
+environment it was given and an 8-second limit, and compares the login without
+regard to case. It sets, reads and prints no token, and it never repeats gh's
+own error output. Run it as its own step right before each write and stop on
+a non-zero exit. Chaining it to the write reports a wrong account only after
+the post has gone out.
+
+| Exit | Output | Meaning |
+|---|---|---|
+| 0 | `ACCOUNT OK <login>` | The signed-in login is the expected one |
+| 7 | `ACCOUNT MISMATCH expected <a> got <b>` | Another account is signed in |
+| 8 | `ACCOUNT UNVERIFIED <reason>: …` | No account in the contract, gh missing, gh failing, a timeout or no readable login |
+
+When the branch has a task, each result is recorded with it: the expected and
+actual login, the outcome and the time. `dev factory status` shows the latest,
+and the board marks a failed or mismatched check for attention until a later
+check passes. `--json` prints `ok`, `outcome`, `expected`, `actual` and
+`recorded`, and `dev factory status --json` carries the latest result as
+`account`.
 
 ### Size signal
 
