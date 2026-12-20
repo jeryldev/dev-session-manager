@@ -1920,6 +1920,9 @@ def parser():
     check.add_argument("argv", nargs="*")
     retro = command("retro", "summarize repeated failures, recoveries and lessons for this repository")
     status = command("status", "show the current task and evidence")
+    lane_report = command("report", "check a final lane report against the delivery contract")
+    lane_report.add_argument("--check", type=Path, required=True, metavar="FILE")
+    lane_report.add_argument("--json", action="store_true")
     command("timeline", "show recorded automation attempts and verdicts").add_argument("--json", action="store_true")
     command("handoff", "record findings, open questions and the next step").add_argument("note")
     command("history", "list tasks in this worktree")
@@ -2378,6 +2381,9 @@ def database(directory, read_only=False):
             id INTEGER PRIMARY KEY, task INTEGER, step TEXT, state TEXT, detail TEXT,
             revision TEXT, recipe TEXT, runner TEXT, recorded INTEGER);
         CREATE INDEX IF NOT EXISTS execution_by_task ON execution(task, id);
+        CREATE TABLE IF NOT EXISTS reports(
+            id INTEGER PRIMARY KEY, task INTEGER, digest TEXT, ok INTEGER, missing INTEGER,
+            gaps TEXT, contract TEXT, recorded INTEGER);
         CREATE TABLE IF NOT EXISTS lessons(
             id INTEGER PRIMARY KEY, task INTEGER, lesson TEXT, exercise TEXT,
             state TEXT DEFAULT 'candidate', due INTEGER DEFAULT 0, streak INTEGER DEFAULT 0);
@@ -2648,6 +2654,90 @@ def contract_text(contract, task, mode, automated=False):
     for heading in REPORT_HEADINGS[3:]:
         lines += ["### " + heading, "<…>"]
     return "\n".join(lines)
+
+
+def plain_heading(line):
+    return re.sub(r"[*_`]+", "", line).strip()
+
+
+def check_report(text, contract):
+    """Return the gaps in a lane report as (kind, item, reason) tuples. Only the last report counts."""
+    lines = text.splitlines()
+    heading = re.compile(r"^ {0,3}#{1,6}\s+(.*?)\s*#*\s*$")
+    starts = [i for i, line in enumerate(lines)
+              if (m := heading.match(line)) and plain_heading(m[1]).casefold().startswith("lane report")]
+    block = lines[starts[-1]:] if starts else lines
+    titles = [(i, plain_heading(m[1]).casefold()) for i, line in enumerate(block) if (m := heading.match(line))]
+    gaps = []
+    for name in REPORT_HEADINGS:
+        if not any(title.startswith(name.casefold()) for _, title in titles):
+            gaps.append(("heading", name, f"no '### {name}' heading"))
+    for label in contract["report"]:
+        pattern = re.compile(r"^\s*(?:[-*+]|\d+[.)])?\s*[*_]*\s*" + re.escape(label) + r"\s*[*_]*\s*:[*_]*(.*)$", re.I)
+        found = next((m for line in block if (m := pattern.match(line))), None)
+        value = PLACEHOLDER.sub("", found[1]).strip() if found else ""
+        if not found:
+            gaps.append(("proof", label, f"no '- {label}:' line"))
+        elif not value:
+            gaps.append(("proof", label, "empty; give the evidence on the same line or n/a: <reason>"))
+        elif re.fullmatch(r"n/?a\W*", value, re.I):
+            gaps.append(("proof", label, "n/a needs a reason: n/a: <reason>"))
+    section = []
+    for index, title in titles:
+        if title.startswith("bug-class checklist"):
+            end = next((i for i, _ in titles if i > index), len(block))
+            section = block[index + 1:end]
+    answered = set()
+    for line in section:
+        m = re.match(r"^\s*(?:[-*+]\s*)?[*_]*(\d{1,3})[.)][*_]*\s+(.*)$", line)
+        answer = m and PLACEHOLDER.sub("", m[2])
+        # An answer word with some reason after it; a bare n/a explains nothing.
+        if answer and re.search(r"\b(applies|does not apply|not applicable|n/a)\b\W*\w", answer, re.I):
+            answered.add(int(m[1]))
+    for number, name in enumerate(contract["bug_classes"], 1):
+        if number not in answered:
+            gaps.append(("bug-class", str(number), safe_line(name) + ": answer applies, how | not applicable, because"))
+    return gaps
+
+
+def report_check(db, args, task, contract):
+    if not contract:
+        raise ValueError('No delivery contract in this profile. Set "contract": "standard" to check reports.')
+    path = args.check
+    if not path.is_file():
+        raise ValueError(f"Cannot read report {path}. Give a regular file.")
+    with path.open("rb") as f:
+        data = f.read(REPORT_LIMIT + 1)
+    if len(data) > REPORT_LIMIT:
+        raise ValueError("Report larger than 4 MiB. Check the final report only.")
+    gaps = check_report(data.decode("utf-8", "replace"), contract)
+    if task:
+        # Evidence, not content: the digest and the names of the gaps.
+        db.execute("INSERT INTO reports(task,digest,ok,missing,gaps,contract,recorded) VALUES(?,?,?,?,?,?,?)",
+                   (task["id"], hashlib.sha256(data).hexdigest(), int(not gaps), len(gaps),
+                    json.dumps([f"{kind}:{item}" for kind, item, _ in gaps]),
+                    digest(json.dumps(contract, sort_keys=True)), int(time.time())))
+    else:
+        print("Not recorded: no task on this branch.", file=sys.stderr)
+    if args.json:
+        print(json.dumps(dict(ok=not gaps, recorded=bool(task),
+                              missing=[dict(kind=k, item=i, reason=r) for k, i, r in gaps])))
+    else:
+        for kind, item, reason in gaps:
+            print(safe_line(f"MISSING  {kind:<9}  {item}  {reason}"))
+        print("REPORT OK" if not gaps else f"REPORT INCOMPLETE: {len(gaps)} missing")
+    return 6 if gaps else 0
+
+
+def last_report(db, task):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reports'").fetchone():
+        return None
+    row = db.execute("SELECT digest,ok,missing,gaps,recorded FROM reports WHERE task=? ORDER BY id DESC LIMIT 1",
+                     (task,)).fetchone()
+    if not row:
+        return None
+    return dict(row, ok=bool(row["ok"]), gaps=json.loads(row["gaps"]))
+
 
 def save_brief(directory, text):
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".md", delete=False) as out:
@@ -3815,6 +3905,8 @@ def main():
     root = Path(git("rev-parse", "--show-toplevel")).resolve()
     if action in ("run", "resume"):
         args.lane = [p.resolve() for p in args.lane]
+    if action == "report":
+        args.check = args.check.resolve()
     os.chdir(root)
     common = Path(git("rev-parse", "--git-common-dir")).resolve()
     linked = Path(git("rev-parse", "--git-dir")).resolve() != common
@@ -3896,6 +3988,8 @@ def main():
         if action == "brief" and args.task is not None:
             task = db.execute("SELECT * FROM tasks WHERE workspace=? AND branch=? AND id=?",
                               (workspace, branch, args.task)).fetchone()
+        if action == "report":
+            return report_check(db, args, task, settings["contract"])
         if not task:
             if action == "status":
                 print('{"task": null}' if args.json else "No active task.")
@@ -3930,6 +4024,7 @@ def main():
         report = evidence(db, task, settings["checks"])
         if action == "status":
             report["execution"] = execution_status(db, task, settings)
+            report["report"] = last_report(db, task["id"])
             if args.json:
                 print(json.dumps(report))
             else:
@@ -3941,6 +4036,9 @@ def main():
                     print("Brief", report["delivery"]["state"], "·", report["delivery"]["tool"])
                 for name, result in report["results"].items():
                     print(f"  {name}  {result}")
+                if last := report["report"]:
+                    print("Report OK" if last["ok"] else f"Report incomplete · {last['missing']} missing",
+                          "·", time.strftime("%Y-%m-%d %H:%M", time.localtime(last["recorded"])))
                 if report["handoffs"]:
                     print(report["handoffs"][-1])
             return
@@ -4012,6 +4110,7 @@ dev() {
             echo -e "  ${BLUE}dev config set <k> <v>${NC}  Change a setting (also: get <k>, unset <k>, path)"
             echo -e "  ${BLUE}dev board${NC}          All open grids, task diffs and checks (--attention --once --json)"
             echo -e "  ${BLUE}dev factory onboard${NC} Review one-time project setup (--preview or --manual)"
+            echo -e "  ${BLUE}dev factory report --check <f>${NC} Check a lane report against the delivery contract (--json)"
             echo -e "  ${BLUE}dev factory --help${NC}  Queue tasks, run checks, resume work and review results"
             echo -e "  ${BLUE}dev agent status${NC}   Each tab's agent (working, idle, waiting, dead) and conversation (--json)"
             echo -e "                     --lanes shows tool, HEAD and tracking counts; --attention filters actionable tabs"

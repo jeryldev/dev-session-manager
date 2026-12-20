@@ -145,3 +145,127 @@ SH
     ! grep -F 'Commit by path' "$HOME/build"
     ! grep -F 'Plan before code' "$HOME/build"
 }
+
+@test "a profile without a contract keeps today's brief, doctor and refuses a report check" {
+    use_profile '{"workflow":["Keep it small"]}'
+    begin_task
+    factory brief
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Delivery contract"* && "$output" != *"FINAL MESSAGE"* && "$output" != *"Bug-class"* ]]
+    [[ "$output" == *"Return what changed"* ]]
+    factory doctor
+    [[ "$output" == *"Contract  off"* ]]
+    good_report >report.md
+    factory report --check report.md
+    [ "$status" -ne 0 ] && [ "$status" -ne 6 ]
+    [[ "$output" == *'"contract"'* ]]
+}
+
+@test "a complete report passes, is recorded without its body and shows in status" {
+    use_profile '{"contract":"standard"}'
+    begin_task
+    good_report >report.md
+    factory report --check report.md
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"REPORT OK"* ]]
+    factory status --json
+    printf '%s' "$output" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)["report"]
+assert r["ok"] is True and r["missing"]==0 and len(r["digest"])==64, r'
+    factory status
+    [[ "$output" == *"Report OK"* ]]
+    store="$(find "$XDG_STATE_HOME" -name tasks.sqlite3)"
+    ! grep -a 'remainder was dropped' "$store"
+}
+
+@test "an incomplete report exits 6 with one MISSING line per gap" {
+    use_profile '{"contract":"standard"}'
+    begin_task
+    good_report | python3 -c '
+import sys
+t=sys.stdin.read()
+t=t.replace("### Owner questions\n","")
+t=t.replace("- RED: test_shares failed with 100 != 101 because the remainder was dropped","- RED:")
+t=t.replace("- Property tests: n/a: no invariant over generated inputs here","- Property tests: n/a")
+t=t.replace("- Review: one finding fixed","- Review: <outcome>")
+t=t.replace("- Read-back: issue re-read, no new comments\n","")
+t=t.replace("4. class 4: not applicable, because nothing here\n","")
+t=t.replace("7. class 7: not applicable, because nothing here","7. class 7: <applies, how | not applicable, because>")
+sys.stdout.write(t)' >report.md
+    factory report --check report.md
+    [ "$status" -eq 6 ]
+    [ "$(grep -c '^MISSING' <<<"$output")" -eq 7 ]
+    for item in 'Owner questions' 'RED' 'Property tests' 'Review' 'Read-back' 'bug-class *4' 'bug-class *7'; do
+        grep -E "^MISSING .*$item" <<<"$output"
+    done
+    [[ "$output" != *"REPORT OK"* ]]
+    factory report --check report.md --json
+    [ "$status" -eq 6 ]
+    printf '%s' "$output" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+assert d["ok"] is False and len(d["missing"])==7 and {"kind","item","reason"}<=set(d["missing"][0]), d'
+    factory status --json
+    [[ "$output" == *'"missing": 7'* ]]
+}
+
+@test "only the last lane report counts and a custom contract drives the labels and classes" {
+    use_profile '{"contract":{"report":["Plan","Demo"],"bug_classes":["Totals add up"]}}'
+    begin_task
+    {
+        printf '## Lane report (held)\n### Outcome\nheld\n'
+        printf '## Lane report (final)\n### Outcome\nok\n### Proof\n- Plan: p\n- Demo: ran it\n'
+        printf '### Bug-class checklist\n1. Totals add up: applies, tested against the ledger figure\n'
+        printf '### What changed\nx\n### Owner questions\nnone\n### Open items\nnone\n'
+    } >report.md
+    factory report --check report.md
+    [ "$status" -eq 0 ]
+    factory brief
+    [[ "$output" == *"- Demo: "* && "$output" == *"1. Totals add up"* && "$output" != *"- RED: "* ]]
+    printf '## Lane report (later)\n### Outcome\nx\n' >>report.md
+    factory report --check report.md
+    [ "$status" -eq 6 ]
+}
+
+@test "report check refuses a missing or non-regular file without recording anything" {
+    use_profile '{"contract":"standard"}'
+    begin_task
+    factory report --check missing.md
+    [ "$status" -ne 0 ] && [ "$status" -ne 6 ]
+    factory report --check .
+    [ "$status" -ne 0 ] && [ "$status" -ne 6 ]
+    factory status --json
+    [[ "$output" == *'"report": null'* ]]
+}
+
+@test "changing the contract stales a saved automation step and a report without a task is not recorded" {
+    printf '#!/bin/sh\ncat >/dev/null\necho changed >result\n' >"$BATS_TEST_TMPDIR/stub-bin/builder"
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/builder"
+    use_profile '{"contract":"standard","checks":{"t":["true"]},"automation":{"jobs":1,"build":["builder"],"review":["builder"]}}'
+    good_report >"$HOME/report.md"
+    factory report --check "$HOME/report.md"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Not recorded"* ]]
+    begin_task
+    factory run --through build
+    [ "$status" -eq 0 ]
+    factory status --json
+    [[ "$output" == *'"state": "ready"'* ]]
+    use_profile '{"contract":{"size_limit":100},"checks":{"t":["true"]},"automation":{"jobs":1,"build":["builder"],"review":["builder"]}}'
+    factory status --json
+    [[ "$output" == *'"state": "stale"'* ]]
+}
+
+@test "bug-class answers accept bold numbering and natural wording but not a bare n/a" {
+    use_profile '{"contract":{"report":["Plan"],"bug_classes":["One","Two","Three"]}}'
+    {
+        printf '## Lane report\n### Outcome\nx\n### Proof\n- **Plan**: p\n### Bug-class checklist\n'
+        printf '**1.** One: applies, covered by the totals test\n2. Two: does not apply, no writes\n3. Three: n/a\n'
+        printf '### What changed\nx\n### Owner questions\nx\n### Open items\nx\n'
+    } >report.md
+    factory report --check report.md
+    [ "$status" -eq 6 ]
+    [ "$(grep -c '^MISSING' <<<"$output")" -eq 1 ]
+    grep -E '^MISSING +bug-class +3' <<<"$output"
+}
