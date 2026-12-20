@@ -1826,6 +1826,7 @@ MODES = {
 REPORT_LIMIT = 4 * 1024 * 1024
 UNTRACKED_LIMIT = (2000, 16 * 1024 * 1024)  # files and bytes counted per size reading
 PLACEHOLDER = re.compile(r"<[^<>\n]*>")  # template text, never evidence
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")  # a GitHub login, as the contract and gh give it
 REPORT_HEADINGS = ("Outcome", "Proof", "Bug-class checklist", "What changed", "Owner questions", "Open items")
 STANDARD_CONTRACT = {
     "size_limit": 600,
@@ -1924,6 +1925,8 @@ def parser():
     lane_report = command("report", "check a final lane report against the delivery contract")
     lane_report.add_argument("--check", type=Path, required=True, metavar="FILE")
     lane_report.add_argument("--json", action="store_true")
+    command("account", "check the signed-in GitHub login against the delivery contract").add_argument(
+        "--json", action="store_true")
     command("timeline", "show recorded automation attempts and verdicts").add_argument("--json", action="store_true")
     command("handoff", "record findings, open questions and the next step").add_argument("note")
     command("history", "list tasks in this worktree")
@@ -2016,8 +2019,7 @@ def contract_settings(value):
     if not labels(contract["bug_classes"], True):
         raise ValueError("contract bug_classes must be a list of one-line strings.")
     account = contract["account"]
-    if account is not None and not (isinstance(account, str) and
-                                    re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", account)):
+    if account is not None and not (isinstance(account, str) and LOGIN.fullmatch(account)):
         raise ValueError("contract account must be a GitHub login.")
     notes = contract["notes_dir"]
     if notes is not None and not (isinstance(notes, str) and re.fullmatch(r"[\w.-]+(/[\w.-]+)*", notes)
@@ -2399,6 +2401,8 @@ def database(directory, read_only=False):
         CREATE TABLE IF NOT EXISTS reports(
             id INTEGER PRIMARY KEY, task INTEGER, digest TEXT, ok INTEGER, missing INTEGER,
             gaps TEXT, contract TEXT, recorded INTEGER);
+        CREATE TABLE IF NOT EXISTS accounts(
+            id INTEGER PRIMARY KEY, task INTEGER, expected TEXT, actual TEXT, outcome TEXT, recorded INTEGER);
         CREATE TABLE IF NOT EXISTS lessons(
             id INTEGER PRIMARY KEY, task INTEGER, lesson TEXT, exercise TEXT,
             state TEXT DEFAULT 'candidate', due INTEGER DEFAULT 0, streak INTEGER DEFAULT 0);
@@ -2630,7 +2634,8 @@ def contract_text(contract, task, mode, automated=False):
     lines = []
     if not automated and mode != "review":
         account = contract["account"]
-        gate = (f"confirm that gh api user --jq .login prints {account} before any gh write." if account else
+        gate = (f"run dev factory account right before each gh write, and stop on a non-zero exit. "
+                f"It expects {account}." if account else
                 "No account is configured. Ask the owner which GitHub login to use before any gh write.")
         lines += ["Delivery contract (in order)",
                   "1. Plan before code. Name each guidance file you opened and quote the passage you rely on.",
@@ -2752,6 +2757,70 @@ def last_report(db, task):
     if not row:
         return None
     return dict(row, ok=bool(row["ok"]), gaps=json.loads(row["gaps"]))
+
+
+ACCOUNT_TIMEOUT = 8
+
+
+def read_login(expected):
+    """One read-only identity query. Returns (outcome, login, reason); gh's own output is never repeated."""
+    if not expected:
+        return "unconfigured", None, "no contract.account in the profile. Set it to the expected GitHub login."
+    import shutil
+    gh = shutil.which("gh")
+    if not gh:
+        return "missing", None, "gh not found on PATH."
+    try:
+        # The caller's environment is passed unchanged: no token or host is set, read or printed here.
+        out = subprocess.run([gh, "api", "user", "--jq", ".login"], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=ACCOUNT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return "timeout", None, f"gh timed out after {ACCOUNT_TIMEOUT} s."
+    except OSError:
+        return "missing", None, "gh could not be started."
+    if out.returncode:
+        return "failed", None, f"gh exit {out.returncode}. Check gh auth status."
+    login = out.stdout.decode("utf-8", "replace").strip()
+    if not LOGIN.fullmatch(login):
+        return "unreadable", None, "gh returned no login."
+    return ("ok" if login.casefold() == expected.casefold() else "mismatch"), login, ""
+
+
+def account_check(db, args, task, contract):
+    expected = (contract or {}).get("account")
+    outcome, login, reason = read_login(expected)
+    if task:
+        db.execute("INSERT INTO accounts(task,expected,actual,outcome,recorded) VALUES(?,?,?,?,?)",
+                   (task["id"], expected, login, outcome, int(time.time())))
+    else:
+        print("Not recorded: no task on this branch.", file=sys.stderr)
+    if args.json:
+        print(json.dumps(dict(ok=outcome == "ok", outcome=outcome, expected=expected, actual=login,
+                              recorded=bool(task))))
+    elif outcome == "ok":
+        print(f"ACCOUNT OK {login}")
+    elif outcome == "mismatch":
+        print(f"ACCOUNT MISMATCH expected {expected} got {login}")
+    else:
+        print(f"ACCOUNT UNVERIFIED {outcome}: {reason}")
+    return 0 if outcome == "ok" else 7 if outcome == "mismatch" else 8
+
+
+def last_account(db, task):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
+        return None
+    row = db.execute("SELECT expected,actual,outcome,recorded FROM accounts WHERE task=? ORDER BY id DESC LIMIT 1",
+                     (task,)).fetchone()
+    return dict(row) if row else None
+
+
+def account_text(last):
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last["recorded"]))
+    if last["outcome"] == "ok":
+        return safe_line(f"Account OK · {last['actual']} · {when}")
+    if last["outcome"] == "mismatch":
+        return safe_line(f"Account mismatch · expected {last['expected']}, got {last['actual']} · {when}")
+    return safe_line(f"Account unverified · {last['outcome']} · {when}")
 
 
 def untracked_lines(path):
@@ -3352,6 +3421,8 @@ def board_task(args, row):
                                                       row["head"], row["dirty"] != 0)
             if size:
                 row["size"] = size
+            if settings["contract"] and (last := last_account(db, task["id"])):
+                row["account"] = last
 
 
 def board_rows(args, target=None):
@@ -3384,6 +3455,8 @@ def board_rows(args, target=None):
             issue = execution
         elif execution == "running" and issue in ("missing", "incomplete"):
             issue = ""
+        if not issue and row.get("account", {}).get("outcome", "ok") != "ok":
+            issue = "account"
         row["attention"] = (reason or issue or ("unconfirmed" if waiting else "setup" if row["blocked"] else None)
                             or ("size" if row.get("size", {}).get("over") else None))
         rows.append(row)
@@ -3557,6 +3630,8 @@ def board_ui(screen, args):
             text.append(f"Context {r['ctx']}%")
         if r.get("size"):
             text.append(size_text(r["size"], r["base"]))
+        if r.get("account"):
+            text.append(account_text(r["account"]))
         text += ["", "LOCAL CHECKS"]
         text += [f"{k}   {v}" for k,v in r["results"].items()] or ["No results recorded"]
         if not r["goal"]:
@@ -3865,7 +3940,8 @@ g/G              First or last
 !                Only workspaces needing attention
 Enter            Visit this tmux workspace
 Space            Reload all projects
-                 The summary shows changed lines since task start and any size limit
+                 The summary shows changed lines since task start and any size limit,
+                 and the latest account check
 Esc              Clear filters and return to summary
 
 INSPECT
@@ -4094,6 +4170,8 @@ def main():
                               (workspace, branch, args.task)).fetchone()
         if action == "report":
             return report_check(db, args, task, settings["contract"])
+        if action == "account":
+            return account_check(db, args, task, settings["contract"])
         if not task:
             if action == "status":
                 print('{"task": null}' if args.json else "No active task.")
@@ -4131,6 +4209,7 @@ def main():
             report["size"] = safe_size(task["workspace"], task["base"], settings["contract"],
                                        report["head"], report["dirty"])
             report["report"] = last_report(db, task["id"])
+            report["account"] = last_account(db, task["id"])
             if args.json:
                 print(json.dumps(report))
             else:
@@ -4147,6 +4226,8 @@ def main():
                 if last := report["report"]:
                     print("Report OK" if last["ok"] else f"Report incomplete · {last['missing']} missing",
                           "·", time.strftime("%Y-%m-%d %H:%M", time.localtime(last["recorded"])))
+                if last := report["account"]:
+                    print(account_text(last))
                 if report["handoffs"]:
                     print(report["handoffs"][-1])
             return
@@ -4219,6 +4300,7 @@ dev() {
             echo -e "  ${BLUE}dev board${NC}          All open grids, task diffs and checks (--attention --once --json)"
             echo -e "  ${BLUE}dev factory onboard${NC} Review one-time project setup (--preview, --manual or --contract)"
             echo -e "  ${BLUE}dev factory report --check <f>${NC} Check a lane report against the delivery contract (--json)"
+            echo -e "  ${BLUE}dev factory account${NC}          Check the signed-in GitHub login before a gh write (--json)"
             echo -e "  ${BLUE}dev factory --help${NC}  Queue tasks, run checks, resume work and review results"
             echo -e "  ${BLUE}dev agent status${NC}   Each tab's agent (working, idle, waiting, dead) and conversation (--json)"
             echo -e "                     --lanes shows tool, HEAD and tracking counts; --attention filters actionable tabs"
