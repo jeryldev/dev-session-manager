@@ -397,9 +397,12 @@ produces `APP-123-export-the-ledger-as-csv`. Without a ticket DSM uses
 
 A clean status is only one check. On macOS DSM uses `lsof` and on Linux
 `/proc` to detect other processes with a working directory inside the lane.
-Linux checks working-directory links owned by the current user. An unreadable
-user-owned link blocks reuse. Protected processes and processes working
-elsewhere can still access the files. Keep shared, remote and
+Linux checks working-directory links owned by the current user. Some user
+services hide their working directory. Preview and enrollment show their count.
+Only approve a lane you know is exclusive. DSM stores a fingerprint of each
+such process (boot, PID and start time). A new protected user process holds
+reuse. Protected processes and processes working elsewhere can still access
+the files. Keep shared, remote and
 externally managed directories out of this workflow.
 
 ### Interrupted switches

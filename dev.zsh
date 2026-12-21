@@ -2446,7 +2446,7 @@ def database(directory, read_only=False):
             repo TEXT, pr INTEGER, previous INTEGER, task INTEGER, landed TEXT, PRIMARY KEY(repo,pr));
         CREATE TABLE IF NOT EXISTS reuse_lanes(
             workspace TEXT PRIMARY KEY, identity TEXT NOT NULL, task INTEGER NOT NULL,
-            goal INTEGER UNIQUE, pending TEXT);
+            goal INTEGER UNIQUE, pending TEXT, protected TEXT NOT NULL DEFAULT '[]');
         CREATE TRIGGER IF NOT EXISTS hold_claim BEFORE DELETE ON queue
         WHEN EXISTS (SELECT 1 FROM reuse_lanes WHERE goal=OLD.id)
         BEGIN SELECT RAISE(ABORT, 'Queued goal reserved for a worktree handoff. Inspect dev factory reuse.'); END;
@@ -2454,16 +2454,17 @@ def database(directory, read_only=False):
             id INTEGER PRIMARY KEY, task INTEGER, lesson TEXT, exercise TEXT,
             state TEXT DEFAULT 'candidate', due INTEGER DEFAULT 0, streak INTEGER DEFAULT 0);
     """)
-    if "kind" not in {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}:
-        db.execute("BEGIN IMMEDIATE")
-        if "kind" not in {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}:
-            db.execute("ALTER TABLE tasks ADD COLUMN kind TEXT DEFAULT 'general'")
-        db.commit()
-    if "scope" not in {r["name"] for r in db.execute("PRAGMA table_info(lessons)")}:
-        db.execute("BEGIN IMMEDIATE")
-        if "scope" not in {r["name"] for r in db.execute("PRAGMA table_info(lessons)")}:
-            db.execute("ALTER TABLE lessons ADD COLUMN scope TEXT")
-        db.commit()
+    for table, column, definition in (
+        ("tasks", "kind", "TEXT DEFAULT 'general'"),
+        ("lessons", "scope", "TEXT"),
+        ("reuse_lanes", "protected", "TEXT NOT NULL DEFAULT '[]'"),
+    ):
+        info = f"PRAGMA table_info({table})"
+        if column not in {r["name"] for r in db.execute(info)}:
+            db.execute("BEGIN IMMEDIATE")
+            if column not in {r["name"] for r in db.execute(info)}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            db.commit()
     return db
 
 
@@ -3891,7 +3892,7 @@ def require_executables(lane, settings, step, through):
             break
 
 
-def lane_processes(root):
+def lane_processes(root, *, approved=(), register=None):
     # A second shell, server or worker is enough to veto the switch. Never read
     # command arguments or pane contents. Exclude this foreground command's ancestry.
     processes = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, check=True, timeout=5)
@@ -3914,10 +3915,27 @@ def lane_processes(root):
         for pid in parents.keys() - ancestors:
             cwd = Path("/proc") / pid.decode() / "cwd"
             try:
-                # Linux can expose a user-owned PID directory with a protected,
-                # root-owned cwd link. Inspect the link itself before reading it.
-                # Permission errors on our own links still veto the handoff.
-                if cwd.lstat().st_uid == os.getuid() and Path(os.readlink(cwd)).is_relative_to(root):
+                if cwd.parent.stat().st_uid != os.getuid():
+                    continue
+                try:
+                    if cwd.lstat().st_uid != os.getuid():
+                        continue
+                    current = Path(os.readlink(cwd))
+                except PermissionError:
+                    # A protected user service can deny readlink even on a
+                    # user-owned link. Pin only those present at enrollment.
+                    # Field 22 is start time in ticks. A comm can contain ')'.
+                    fields = (cwd.parent / "stat").read_bytes().rsplit(b")", 1)[-1].split()
+                    if len(fields) < 20 or not fields[19].isdigit():
+                        raise ValueError("Cannot verify a protected process.")
+                    boot = Path("/proc/sys/kernel/random/boot_id").read_bytes()
+                    key = hashlib.sha256(boot + pid + b":" + fields[19]).hexdigest()
+                    if register is not None:
+                        register.add(key)
+                    elif key not in approved:
+                        raise ValueError("New protected process. Verify lane ownership before renewing approval.")
+                    continue
+                if current.is_relative_to(root):
                     yield pid
             except (FileNotFoundError, ProcessLookupError):
                 continue
@@ -3941,7 +3959,7 @@ def reuse_identity(root, common):
     return repo, digest(json.dumps(identity))
 
 
-def check_lane(root, common, branch, head, *, idle=True):
+def check_lane(root, common, branch, head, *, idle=True, approved=(), register=None):
     row = next((r for r in lane_inventory(root, common) if r["path"] == str(root)), None)
     if not row or row["kind"] != "linked" or row["owner"] != "local" or (row["branch"], row["head"]) != (branch, head):
         raise ValueError("Lane ownership, branch or HEAD changed.")
@@ -3958,7 +3976,7 @@ def check_lane(root, common, branch, head, *, idle=True):
         holds.append("hidden index entries")
     if holds:
         raise ValueError("Reuse held: " + ", ".join(holds))
-    if idle and next(lane_processes(root), None):
+    if idle and next(lane_processes(root, approved=approved, register=register), None):
         raise ValueError("Another local process is using this worktree. Stop it before reuse.")
 
 
@@ -4032,7 +4050,8 @@ def reuse_plan(db, root, common):
         raise ValueError("A previous task used this destination. Choose a new queued goal.")
     if git("for-each-ref", "--format=%(refname)", "refs/heads/" + name, "refs/remotes/origin/" + name, cwd=root):
         raise ValueError("Destination branch already exists. Inspect the queued goal.")
-    return dict(repo=repo, identity=identity, task=task, item=item, goal=goal, name=name)
+    return dict(repo=repo, identity=identity, task=task, item=item, goal=goal, name=name,
+                protected=json.loads(claim["protected"]) if "protected" in claim.keys() else [])
 
 
 def verify_remote(plan, root, fds):
@@ -4075,13 +4094,13 @@ def prepare_reuse(args, db, root, common, plan, fds, mask):
     item, goal = plan["item"], plan["goal"]
     if reuse_plan(db, root, common) != plan:
         raise ValueError("Handoff changed. Preview again.")
-    check_lane(root, common, branch, item["head"])
+    check_lane(root, common, branch, item["head"], approved=plan["protected"])
     base = verify_remote(plan, root, fds)
     incoming = set(git("ls-tree", "-r", "--name-only", "-z", base, "--",
                        "bin/agent-grid", ".agents/skills", ".claude", "docs/rules", cwd=root).split("\0"))
     if not standalone_workflow(capabilities(root, common, incoming=incoming)):
         raise ValueError("A managed workflow or learning mode owns the new base. No switch made.")
-    check_lane(root, common, branch, item["head"])
+    check_lane(root, common, branch, item["head"], approved=plan["protected"])
     pending = json.dumps(dict(previous=branch, head=item["head"], target=plan["name"], base=base, goal=goal["id"]))
     # Persist intent before the first filesystem transition. A crash never
     # authorizes a second checkout, hook invocation or assignment.
@@ -4102,7 +4121,7 @@ def prepare_reuse(args, db, root, common, plan, fds, mask):
         result = subprocess.run(settings["reuse_prepare"], cwd=root, stdin=subprocess.DEVNULL, pass_fds=fds, umask=mask)
         if result.returncode:
             raise ValueError("Lane preparation failed. Inspect dev factory reuse before recovery.")
-    check_lane(root, common, plan["name"], base)
+    check_lane(root, common, plan["name"], base, approved=plan["protected"])
     return base
 
 
@@ -4141,27 +4160,29 @@ def reuse_lane(args, root, common, settings, mask):
                     print("Hold · PR does not match this local head.")
         return
     with closing(database(directory, read_only=preview)) as db:
-        if preview and not reuse_claim(db, root):
-            print("Dedicated lane approval required. Use reuse --enable only after checking exclusive ownership.")
-            repo, _ = reuse_identity(root, common)
-            _, _, branch = require_local_build(args, root, common)
-            check_lane(root, common, branch, git("rev-parse", "HEAD"))
-            reuse_task(db, root, branch)
-            print(safe_line(f"{repo} · {branch} · local checks passed. Closeout still required."))
-            return
-        if args.enable or args.disable:
+        if args.disable:
             with workspace_lock(directory, str(root)), db:
-                if args.disable:
-                    db.execute("DELETE FROM reuse_lanes WHERE workspace=?", (str(root),))
-                    print("Reuse disabled. Files and queued goals unchanged.")
-                    return
+                db.execute("DELETE FROM reuse_lanes WHERE workspace=?", (str(root),))
+                print("Reuse disabled. Files and queued goals unchanged.")
+            return
+        if args.enable or (preview and not reuse_claim(db, root)):
+            with workspace_lock(directory, str(root)) if args.enable else nullcontext(), db:
                 if reuse_claim(db, root):
                     raise ValueError("Already registered. Inspect dev factory reuse before reuse --disable.")
+                if preview:
+                    print("Dedicated lane approval required. Use reuse --enable only after checking exclusive ownership.")
                 repo, identity = reuse_identity(root, common)
                 _, _, branch = require_local_build(args, root, common)
-                check_lane(root, common, branch, git("rev-parse", "HEAD"))
+                protected = set()
+                check_lane(root, common, branch, git("rev-parse", "HEAD"), register=protected)
                 task = reuse_task(db, root, branch)
-                db.execute("INSERT INTO reuse_lanes(workspace,identity,task) VALUES(?,?,?)", (str(root), identity, task))
+                if protected:
+                    print(f"Cannot inspect {len(protected)} protected user process(es). Confirm exclusive lane ownership.")
+                if preview:
+                    print(safe_line(f"{repo} · {branch} · local checks passed. Closeout still required."))
+                    return
+                db.execute("INSERT INTO reuse_lanes(workspace,identity,task,protected) VALUES(?,?,?,?)",
+                           (str(root), identity, task, json.dumps(sorted(protected))))
                 print(safe_line(f"Approved {root} for {repo}. Use reuse --watch to wait for one handoff."))
                 return
         previous = None
@@ -4181,7 +4202,7 @@ def reuse_lane(args, root, common, settings, mask):
         item = plan["item"]
         print(safe_line(f"PR #{item['pr']} → origin/main → {plan['name']} · {plan['goal']['goal']}"), flush=True)
         if preview:
-            check_lane(root, common, item["branch"], item["head"])
+            check_lane(root, common, item["branch"], item["head"], approved=plan["protected"])
             print("Local preview only. Live PR, CI, base and preparation checks still required.")
             return
         args.lane, args.through, args.dry_run = [root], "review", False

@@ -350,10 +350,11 @@ SH
     [ ! -e "$HOME/jobs" ]
 }
 
-@test "Linux checks ownership of cwd links and still holds unreadable user jobs" {
+@test "Linux checks protected cwd links against the approved process identities" {
     # Reproduce a protected procfs link on either runner without touching a real process.
     python3 - "$DEV" <<'PY'
 import ast
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -376,12 +377,20 @@ with patch.object(sys, "platform", "linux"), patch.object(os, "getuid", return_v
     assert list(lane_processes(lane)) == []
     read.assert_not_called()
     link.return_value = parent
-    try:
-        list(lane_processes(lane))
-    except PermissionError:
-        pass
-    else:
-        raise AssertionError("unreadable user-owned cwd must block reuse")
+    # A protected process present during exclusive approval can persist.
+    # A new process (including a recycled PID) must stop the transition.
+    proc = b"812345 (job name) S " + b"0 " * 18 + b"123"
+    with patch.object(Path, "read_bytes", side_effect=[proc, b"boot", proc, b"boot", proc+b"4", b"boot"]):
+        baseline = set()
+        assert not list(lane_processes(lane, register=baseline))
+        assert len(baseline) == 1
+        assert not list(lane_processes(lane, approved=baseline))
+        try:
+            list(lane_processes(lane, approved=baseline))
+        except ValueError as exc:
+            assert "protected" in str(exc)
+        else:
+            raise AssertionError("new protected process must hold reuse")
     read.side_effect = None
     read.return_value = "/work/lane/subdir"
     assert list(lane_processes(lane)) == [b"812345"]
