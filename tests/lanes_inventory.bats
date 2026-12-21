@@ -36,6 +36,9 @@ r={v["id"]:v for v in rows}
 assert r["external:4"]["branch"] is None and "detached" in r["external:4"]["holds"]
 assert "controller lock" in r["slot:4"]["holds"]
 assert r["slot:4"]["branch"]=="demo" and r["primary"]["owner"]=="agent-grid"'
+    run zsh "$DEV" factory reuse --dry-run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"external:4"* && "$output" == *"Never use numbered slot"* ]]
     [ ! -e "$HOME/unexpected" ]
     [ ! -d "$XDG_STATE_HOME/dev-session-manager/factory" ]
 }

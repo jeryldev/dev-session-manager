@@ -22,6 +22,7 @@ if F is already in use.
 | `N` | Define a separate goal, acceptance criterion, playbook, mode and risk |
 | `+`, `t` | Add a local goal or show this clone's queue. Press `t` again and enter its number to take it locally |
 | `w` | [Inspect all local worktrees](#inspect-worktrees-before-a-handoff) in this clone, including ones without a tab |
+| `u` | [Preview a handoff](#reuse-a-dedicated-lane) or inspect the selected controller's lane |
 | `P`, `f` | [Read cached PRs](#follow-a-pull-request) or enter a PR number to refresh it from GitHub |
 | `R` | Inspect the most recent task per worktree and branch, including work outside open grids |
 | `b`, `d` | Read the compact brief or inspect a diff. Press the same key again for the summary |
@@ -323,6 +324,93 @@ its existing task. DSM never creates an overflow worktree or takes over a queue.
 With no grids open, `w` and `P` use the directory where you opened the board.
 Press Esc to return. With an open grid, they use the selected row.
 
+## Reuse a dedicated lane
+
+Press `u` on a selected grid row or run `dev factory reuse` in the lane.
+This is a local preview. In a managed project it identifies the owner, lane,
+Git holds and cached PR evidence. Agent Grid keeps its external lanes, numbered
+slots and leased workers separate. Hand the result to the existing controller.
+DSM never runs a recycle command or a second queue for that controller.
+
+For a **standalone GitHub project**, use a dedicated linked worktree with an
+[automation profile](#supervised-execution), a current build task on its topic
+branch and an owner that can export [closeout evidence](#import-an-owner-snapshot).
+Reserve the directory for DSM. Close other shells, editors, jobs and agents
+using that path. The primary checkout, managed workflows, learning mode,
+stacked work and bases other than `main` are outside this automatic flow.
+
+```sh
+# Inside the dedicated lane, after reviewing its profile and exclusive ownership
+dev factory reuse --enable
+dev factory queue 'APP-123 Export the ledger as CSV'
+dev factory reuse --watch
+```
+
+The approval stays local to this worktree and profile. It advances to the
+next assigned task on a successful switch. It does not launch a service.
+`--watch` waits in the foreground for **one** handoff. It watches the local
+SQLite store, without polling GitHub or asking an agent to check status.
+Ctrl-C cancels the wait. You can keep working in another checkout.
+
+Your existing closeout process can run these commands from the primary checkout
+or another worktree of this clone after the PR lands.
+
+```sh
+dev factory follow 42 --refresh
+dev factory follow 42 --import /path/to/owner-closeout.json
+```
+
+Only use a trusted, actual snapshot. The example open PR is insufficient.
+The watched head must match a same-repository PR merged into `main`. The
+owner snapshot must be at most 30 minutes old and include matching ticket
+closure and read-back, successful required CI, approved review and gate,
+QA posted or marked inapplicable, and a completed retro disposition with
+a receipt. A running or failed local build or unconfirmed delivery also
+holds the lane. Without a snapshot producer, keep using manual assignment.
+
+If the evidence is already available, use `dev factory reuse --dry-run` to
+preview the first queued goal, then `dev factory reuse --next` to act once.
+Only `--next` and `--watch` can start paid work. Queue only independent,
+authorized tasks. The oldest goal wins. A leading ticket such as `APP-123`
+produces `APP-123-export-the-ledger-as-csv`. Without a ticket DSM uses
+`dsm/task-<queue-id>-<description>`. Branch collisions stop the transition.
+
+### What changes at handoff
+
+1. DSM locks the scheduler and lane, checks Git and local processes, then
+   verifies the live PR, Actions run attempts and absence of another open PR
+   on that branch. It fetches `origin/main` and confirms it contains the
+   recorded merge commit, including squash merges.
+2. DSM reserves the goal and creates a new branch at the fetched commit in the
+   same directory. The old branch, primary checkout and task history survive.
+   DSM never calls a hard reset, cleans files, deletes branches or resets a DB.
+3. Optionally set `"reuse_prepare": ["bin/prepare-lane"]` in the trusted
+   local profile **before** approval. This command runs on the new base with
+   no stdin. Use an existing idempotent project check for dependencies,
+   environment health or schema compatibility. Review what that command can
+   change. A nonzero exit, missing required file, changed head or dirty result
+   stops dispatch. DSM does not infer permission to run migrations.
+4. The existing scheduler takes one goal and starts a fresh build, checks and
+   independent review. New tasks get their own evidence and brief. Custom
+   adapters must start fresh sessions. Use `dev factory status` and
+   `dev factory resume` for a task that already started.
+
+A clean status is only one check. On macOS DSM uses `lsof` and on Linux
+`/proc` to detect other processes with a working directory inside the lane.
+Processes elsewhere can still access its files. Keep shared, remote and
+externally managed directories out of this workflow.
+
+### Interrupted switches
+
+Run `dev factory reuse`, `git status` and `dev factory queue` before taking
+action. If the switch or preparation was interrupted, the preview shows the
+old and proposed branches and SHAs. The goal stays reserved and preparation
+is never replayed automatically. Inspect edits and any side effects first.
+`dev factory reuse --disable` revokes approval and releases that reservation.
+It leaves the files, branches and queued goal in place. You can then finish
+preparation manually and use `dev factory take ID` on the verified branch.
+Review ownership again before re-enabling reuse.
+
 ## Follow a pull request
 
 ```sh
@@ -457,8 +545,9 @@ basic instructions. Mode and risk guide the recipient. They do not sandbox a too
 
 The default brief keeps the latest run per check and the latest handoff when
 that saves space. Make each handoff self-contained, including unresolved blockers.
-The brief points to earlier history. Approved lessons and current guidance are
-retained. Aliases of the same file and a bare `@AGENTS.md` forwarder are listed
+The brief points to earlier history. Mandatory project guidance and delivery
+contracts stay outside the optional lesson budget. Independent review briefs
+omit builder notes and lessons, even with `--full`. Aliases of the same file and a bare `@AGENTS.md` forwarder are listed
 once. Provider-specific files remain separate.
 
 ```sh
@@ -673,6 +762,12 @@ and then 30 days. Run `practice` to see the next due exercise.
 
 A candidate is available for practice immediately. Only `promote` includes it in future
 briefs for this repository. `retire` removes it from those briefs and the due queue.
+Use `learn ... --scope ledger` to match a whole word in the next goal or
+acceptance criteria, or `--scope bug` to match the bug playbook as well.
+Unscoped lessons apply project-wide. Compact briefs select up to two matching
+lessons in 512 UTF-8 bytes, preferring scoped and newer lessons. Duplicates
+and oversized entries are skipped. `brief --stats` explains omissions by ID
+and reports actual bytes. `brief --full` shows all distinct matching lessons.
 Previously exported files stay unchanged. Review the rule against two distinct failures
 or a demonstrated invariant, then encode it in a deterministic test when possible.
 These commands change local guidance and recall schedules. They never train model weights,

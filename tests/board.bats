@@ -427,6 +427,8 @@ assert p["checks"]=={"test":["npm","test"]} and p["automation"] is None' "$profi
     wait_text 'extra'
     tmux send-keys -t "$PANE" P
     wait_text 'No tracked PRs'
+    tmux send-keys -t "$PANE" u
+    wait_text 'Dedicated lane approval'
     tmux send-keys -t "$PANE" q
     wait_text 'BOARD_EXIT'
 }

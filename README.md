@@ -153,6 +153,19 @@ dev factory retro --merges
 CI, ticket read-back, QA and existing review and retro receipts. Tracking is
 optional. The project keeps control of merge, assignments and workspace reuse.
 
+### Reuse a worktree for the next task
+
+Press **prefix + F**, then **u** to preview the selected lane. In managed
+projects the existing controller retains ownership. In a standalone GitHub
+project, [approve a dedicated linked lane](docs/factory.md#reuse-a-dedicated-lane)
+with `dev factory reuse --enable`. Run `dev factory reuse --watch` to wait for a
+verified closeout and start one queued goal on a fresh branch from `origin/main`.
+
+This requires a local automation profile and a trusted post-merge snapshot.
+Use `dev factory reuse --dry-run` to inspect readiness without launching an agent.
+Compact builder briefs carry at most two applicable optional lessons. Reviewers
+receive the task and evidence without the builder's handoff notes.
+
 ### Run a local build through review
 
 Press **prefix + F**, select a workspace and press `o` for [one-time setup](docs/factory.md#one-time-project-setup).

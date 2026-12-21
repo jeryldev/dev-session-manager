@@ -89,7 +89,16 @@ Keep SQLite per clone and local JSON profiles. Add no service, vector database, 
 
 **Exit test.** Replay a push while review is pending, an offline provider, a late comment, a duplicate webhook and a merged PR with a dirty checkout. Each transition remains attributable to its source. No automatic merge, deletion or second paid review occurs.
 
-### v3.17 · Give each task only the context it needs
+### v3.17 · Reuse a dedicated lane and scope the next handoff
+
+The first [standalone handoff](../factory.md#reuse-a-dedicated-lane) moves
+into this release. Start with one approved linked directory, a verified merge,
+a fresh branch and one queued independent goal. Retain the original branch and
+receipt. Leave managed lifecycle decisions with their controller. A failed
+preparation must preserve files, hold the claim and prevent a second launch.
+Shared capacity planning and automated recovery across lanes remain in v3.18.
+
+Further context goals
 
 1. Inventory guidance by canonical path and content hash. Resolve aliases and forwarding files. Match the declared task kind, changed paths and project mappings. Present relevant references before loading text. Preserve mandatory instructions and surface conflicts.
 2. Scope lessons by subsystem, task kind, file pattern and role. Default to at most two applicable optional lessons and 512 UTF-8 bytes total. Show included and omitted items with reasons. The operator can inspect full history locally.

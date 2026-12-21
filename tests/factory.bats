@@ -281,3 +281,29 @@ assert r["lessons"]=={"candidate":1},r'
     factory status --json
     [[ "$output" == *'"input": "failed"'* ]]
 }
+
+@test "compact handoffs scope and bound optional lessons, drop duplicates and keep reviews independent" {
+    begin_task --kind bug
+    factory handoff "builder's private diagnosis"
+    factory learn 'Check rounding' --scope cents --exercise why
+    [ "$status" -eq 0 ]
+    factory learn 'Unrelated' --scope handover --exercise why
+    factory learn 'Check rounding' --scope cents --exercise why
+    factory learn 'Check overflow' --scope bug --exercise why
+    factory learn 'Project fallback' --exercise why
+    factory learn "$(python3 -c "print('é'*260)")" --scope cents --exercise why
+    for i in {1..6}; do factory promote "$i"; [ "$status" -eq 0 ]; done
+    factory brief
+    [ "$status" -eq 0 ]
+    [ "$(grep -c 'Check rounding' <<<"$output")" -eq 1 ]
+    [[ "$output" == *"Check overflow"* && "$output" != *Unrelated* && "$output" != *é* && "$output" != *fallback* ]]
+    factory brief --stats
+    printf '%s' "$output" | python3 -c 'import json,sys
+s=json.load(sys.stdin)
+assert 0<s["lesson_bytes"]<=512 and len(s["included_lessons"])==2 and len(s["omitted_lessons"])==4,s'
+    factory brief --review --full
+    [[ "$output" != *diagnosis* && "$output" != *rounding* && "$output" == *"Shares sum"* ]]
+    factory begin 'handover' --new
+    factory brief
+    [[ "$output" == *Unrelated* && "$output" == *fallback* && "$output" != *rounding* && "$output" != *overflow* ]]
+}
