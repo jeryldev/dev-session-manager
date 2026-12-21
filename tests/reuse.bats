@@ -349,3 +349,41 @@ SH
     [ "$status" -eq 0 ]
     [ ! -e "$HOME/jobs" ]
 }
+
+@test "Linux checks ownership of cwd links and still holds unreadable user jobs" {
+    # Reproduce a protected procfs link on either runner without touching a real process.
+    python3 - "$DEV" <<'PY'
+import ast
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+source = Path(sys.argv[1]).read_text().split("<<'DEV_FACTORY_PY'\n", 1)[1].split("\nDEV_FACTORY_PY\n", 1)[0]
+fn = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == "lane_processes")
+exec(compile(ast.Module(body=[fn], type_ignores=[]), "dev factory", "exec"))
+
+parent = SimpleNamespace(st_uid=1000)
+protected = SimpleNamespace(st_uid=0)
+process = SimpleNamespace(stdout=b"812345 1\n")
+lane = Path("/work/lane")
+with patch.object(sys, "platform", "linux"), patch.object(os, "getuid", return_value=1000), \
+     patch.object(subprocess, "run", return_value=process), patch.object(Path, "exists", return_value=True), \
+     patch.object(Path, "stat", return_value=parent), patch.object(Path, "lstat", return_value=protected) as link, \
+     patch.object(os, "readlink", side_effect=PermissionError("protected cwd")) as read:
+    assert list(lane_processes(lane)) == []
+    read.assert_not_called()
+    link.return_value = parent
+    try:
+        list(lane_processes(lane))
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("unreadable user-owned cwd must block reuse")
+    read.side_effect = None
+    read.return_value = "/work/lane/subdir"
+    assert list(lane_processes(lane)) == [b"812345"]
+PY
+}

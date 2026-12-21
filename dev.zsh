@@ -3912,9 +3912,12 @@ def lane_processes(root):
                 yield pid
     elif sys.platform.startswith("linux") and Path("/proc/self/cwd").exists():
         for pid in parents.keys() - ancestors:
-            path = Path("/proc") / pid.decode()
+            cwd = Path("/proc") / pid.decode() / "cwd"
             try:
-                if path.stat().st_uid == os.getuid() and Path(os.readlink(path / "cwd")).is_relative_to(root):
+                # Linux can expose a user-owned PID directory with a protected,
+                # root-owned cwd link. Inspect the link itself before reading it.
+                # Permission errors on our own links still veto the handoff.
+                if cwd.lstat().st_uid == os.getuid() and Path(os.readlink(cwd)).is_relative_to(root):
                     yield pid
             except (FileNotFoundError, ProcessLookupError):
                 continue
