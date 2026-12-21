@@ -92,7 +92,23 @@ isolate_tmux() {
 # -f /dev/null is belt and braces: HOME is already redirected, but this makes
 # the stock-config intent explicit at the call site.
 start_isolated_server() {
-    tmux -f /dev/null new-session -d -s "${1:-isolated-test}"
+    local error code name="${1:-isolated-test}"
+    if error="$(tmux -f /dev/null new-session -d -s "$name" 2>&1)"; then
+        return 0
+    else
+        code=$?
+    fi
+    # On hosted Linux a client can still see a shutting-down server after
+    # the probe exits. Retry setup once, only if no session survived.
+    if [[ "$error" == "server exited unexpectedly" ]]; then
+        sleep 0.1
+        if ! tmux has-session 2>/dev/null; then
+            tmux -f /dev/null new-session -d -s "$name"
+            return $?
+        fi
+    fi
+    printf '%s\n' "$error" >&2
+    return "$code"
 }
 
 # Only ever tear down a server we can prove is the isolated one.

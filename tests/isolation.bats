@@ -26,3 +26,39 @@ setup() {
         [ "$(command -v "$tool")" = "$BATS_TEST_TMPDIR/stub-bin/$tool" ]
     done
 }
+
+@test "isolated startup recovers once only when tmux exits before creating a session" {
+    isolate_tmux
+    cat > "$BATS_TEST_TMPDIR/stub-bin/tmux" <<'SH'
+#!/bin/sh
+if [ "$1" = has-session ]; then [ "$FAIL" = live ]; exit $?; fi
+echo "$*" >> "$HOME/starts"
+if [ "$FAIL" = once ] && [ "$(wc -l < "$HOME/starts")" -gt 1 ]; then exit 0; fi
+if [ "$FAIL" = other ]; then echo "bad option" >&2; exit 2; fi
+echo "server exited unexpectedly" >&2
+exit 1
+SH
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/tmux"
+    hash -r
+    export FAIL=once
+    run start_isolated_server keep
+    [ "$status" -eq 0 ]
+    [ "$(grep -cx -- '-f /dev/null new-session -d -s keep' "$HOME/starts")" -eq 2 ]
+    : > "$HOME/starts"
+    export FAIL=always
+    run start_isolated_server keep
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"server exited unexpectedly"* ]]
+    [ "$(wc -l < "$HOME/starts")" -eq 2 ]
+    : > "$HOME/starts"
+    export FAIL=live
+    run start_isolated_server keep
+    [ "$status" -eq 1 ]
+    [ "$(wc -l < "$HOME/starts")" -eq 1 ]
+    : > "$HOME/starts"
+    export FAIL=other
+    run start_isolated_server keep
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"bad option"* ]]
+    [ "$(wc -l < "$HOME/starts")" -eq 1 ]
+}
