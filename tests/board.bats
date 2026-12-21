@@ -416,3 +416,62 @@ p=json.load(open(sys.argv[1]))
 assert p["checks"]=={"test":["npm","test"]} and p["automation"] is None' "$profile"
     [ ! -e "$FEAT/ran" ]
 }
+
+@test "board shows every local worktree and cached PRs without requiring another grid or agent" {
+    git -C "$ONE" remote add origin git@github.com:example/app.git
+    git -C "$ONE" worktree add -q -b extra "$CODE/extra"
+    PANE="$(tmux new-session -P -F '#{pane_id}' -d -s board -x 135 -y 35 "zsh '$DEV' factory board; echo BOARD_EXIT; exec sleep 120")"
+    wait_text 'alpha'
+    tmux send-keys -t "$PANE" w
+    wait_text 'Local worktrees'
+    wait_text 'extra'
+    tmux send-keys -t "$PANE" P
+    wait_text 'No tracked PRs'
+    tmux send-keys -t "$PANE" q
+    wait_text 'BOARD_EXIT'
+}
+
+@test "a normal project session can inspect lanes without opening a DSM grid" {
+    start_isolated_server
+    tmux kill-session -t '=dev-alpha-grid'
+    tmux kill-session -t '=dev-beta-grid'
+    PANE="$(tmux new-session -P -F '#{pane_id}' -d -s plain -c "$ONE" -x 106 -y 25 "zsh '$DEV' board; echo BOARD_EXIT; exec sleep 120")"
+    wait_text 'No grids open'
+    tmux send-keys -t "$PANE" w
+    wait_text 'Local worktrees'
+    wait_text 'feat  '
+    tmux send-keys -t "$PANE" Escape
+    wait_text 'No grids open'
+    tmux send-keys -t "$PANE" q
+    wait_text 'BOARD_EXIT'
+}
+
+@test "board refresh reads only the chosen PR once and cached view stays offline" {
+    git -C "$ONE" remote add origin git@github.com:demo/example.git
+    cat > "$BATS_TEST_TMPDIR/stub-bin/gh" <<'SH'
+#!/bin/sh
+echo "$@" >> "$HOME/requests"
+test "$*" = 'api --hostname github.com --method GET repos/demo/example/pulls/31' || exit 1
+sha=$(git rev-parse HEAD)
+cat <<JSON
+{"number":31,"state":"closed","merged":false,"merged_at":null,
+"head":{"ref":"main","sha":"$sha","repo":{"full_name":"demo/example"}},
+"base":{"ref":"release","sha":"$sha","repo":{"full_name":"demo/example"}}}
+JSON
+SH
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/gh"
+    PANE="$(tmux new-session -P -F '#{pane_id}' -d -s refresh -x 124 -y 32 "zsh '$DEV' board; echo END_BOARD; exec sleep 120")"
+    wait_text 'alpha'
+    tmux send-keys -t "$PANE" f Escape
+    wait_text 'WORKSPACES'
+    [ ! -f "$HOME/requests" ]
+    tmux send-keys -t "$PANE" f 3 1 Enter
+    wait_text '#31 closed'
+    tmux send-keys -t "$PANE" w
+    wait_text 'Local worktrees'
+    tmux send-keys -t "$PANE" P
+    wait_text '#31 closed'
+    [ "$(wc -l <"$HOME/requests")" -eq 1 ]
+    tmux send-keys -t "$PANE" q
+    wait_text 'END_BOARD'
+}

@@ -8,7 +8,7 @@
 # Repository: https://github.com/jeryldev/dev-session-manager
 
 # Version
-DEV_VERSION="3.15.0"
+DEV_VERSION="3.16.0"
 
 # This file, sourced or executed: key bindings run it again from tmux. Made
 # absolute but not resolved: Homebrew's bin/dev is a symlink into a versioned
@@ -1873,6 +1873,8 @@ def parser():
     form = panel.add_mutually_exclusive_group()
     form.add_argument("--json", action="store_true")
     form.add_argument("--once", action="store_true")
+    command("lanes", "inspect all local worktrees and reuse holds without assigning work").add_argument(
+        "--json", action="store_true")
     doctor = command("doctor", "inspect project guidance and integration warnings")
     setup = command("onboard", "detect local tools and project checks, then review a one-time profile")
     setup.description = ("Review detected tools and checks. Approval saves one profile for this clone "
@@ -1925,6 +1927,16 @@ def parser():
     check.add_argument("name")
     check.add_argument("argv", nargs="*")
     retro = command("retro", "summarize repeated failures, recoveries and lessons for this repository")
+    retro.add_argument("--ledger", type=Path, metavar="FILE", help="compare an existing local retro list with --merges")
+    retro.add_argument("--merges", action="store_true", help="show tracked merges, QA and retro receipts")
+    watch = command("follow", "inspect PR evidence, refresh GitHub or import a controller snapshot")
+    watch.add_argument("pr", type=int, nargs="?")
+    change = watch.add_mutually_exclusive_group()
+    change.add_argument("--refresh", action="store_true", help="read this PR and its Actions runs from GitHub")
+    change.add_argument("--history", action="store_true", help="list imported owner snapshots for this PR")
+    change.add_argument("--import", dest="import_file", type=Path, metavar="FILE",
+                        help="attach a version 1 owner snapshot to a refreshed PR")
+    watch.add_argument("--json", action="store_true")
     status = command("status", "show the current task and evidence")
     lane_report = command("report", "check a final lane report against the delivery contract")
     lane_report.description = ("Check the last lane report (up to 4 MiB). Put proof labels under Proof "
@@ -2411,6 +2423,13 @@ def database(directory, read_only=False):
             gaps TEXT, contract TEXT, recorded INTEGER);
         CREATE TABLE IF NOT EXISTS accounts(
             id INTEGER PRIMARY KEY, task INTEGER, expected TEXT, actual TEXT, outcome TEXT, recorded INTEGER);
+        CREATE TABLE IF NOT EXISTS pulls(
+            repo TEXT, pr INTEGER, branch TEXT, snapshot TEXT NOT NULL, receipt TEXT,
+            offline INTEGER, PRIMARY KEY(repo,pr));
+        CREATE INDEX IF NOT EXISTS pulls_by_branch ON pulls(repo,branch);
+        CREATE TABLE IF NOT EXISTS pull_history(
+            repo TEXT, pr INTEGER, receipt TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS history_by_pull ON pull_history(repo,pr);
         CREATE TABLE IF NOT EXISTS lessons(
             id INTEGER PRIMARY KEY, task INTEGER, lesson TEXT, exercise TEXT,
             state TEXT DEFAULT 'candidate', due INTEGER DEFAULT 0, streak INTEGER DEFAULT 0);
@@ -2454,7 +2473,470 @@ def learning(db, args):
         print(f"#{row['id']}  {row['lesson'] if args.reveal else row['exercise']}")
 
 
+# PR identities are independent of tasks, paths and provider sessions. Pull
+# observations and controller evidence have different owners and clocks.
+FOLLOW_TTL = 1800
+
+
+def github_alias(name):
+    # Support explicit account aliases without running ssh (Match exec),
+    # reading keys or accepting a hostname just because of its prefix.
+    config = Path.home() / ".ssh/config"
+    if not config.is_file():
+        return False
+    active = False
+    with config.open(errors="replace") as stream:
+        for line in stream:
+            pair = line.partition("#")[0].strip().lower().replace("=", " ", 1).split()
+            if not pair:
+                continue
+            if pair[0] in ("host", "match"):
+                active = pair == ["host", name.lower()]
+            elif active and pair[0] == "hostname":
+                return pair == ["hostname", "github.com"]
+    return False
+
+
+def github_origin(cwd=None):
+    try:
+        url = git("remote", "get-url", "origin", cwd=cwd)
+    except ValueError:
+        return None
+    alias = re.fullmatch(r"git@([A-Za-z0-9.-]+):(.+)", url)
+    if alias and alias[1].lower() != "github.com" and github_alias(alias[1]):
+        url = "git@github.com:" + alias[2]
+    match = re.fullmatch(r"(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)"
+                         r"([A-Za-z0-9-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?", url, re.I)
+    if match and match[1].split("/")[1] not in (".", ".."):
+        return match[1].lower()
+
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate snapshot field.")
+    return result
+
+
+def require_field(ok):
+    if not ok:
+        raise ValueError("Invalid or mismatched PR evidence. Check the snapshot schema and refresh the PR.")
+
+
+def valid_sha(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{40}", value))
+
+
+def positive(value):
+    return type(value) is int and 0 < value < 2**63
+
+
+def label(value):
+    return isinstance(value, str) and 0 < len(value) <= 255 and value.isprintable() and bool(value.strip())
+
+
+def github_read(endpoint):
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    proc = subprocess.run(["gh", "api", "--hostname", "github.com", "--method", "GET", endpoint],
+                          capture_output=True, timeout=20, env=env, stdin=subprocess.DEVNULL)
+    require_field(not proc.returncode and len(proc.stdout) <= 8 * 1024 * 1024)
+    return json.loads(proc.stdout)
+
+
+def github_observation(repo, number):
+    from datetime import datetime
+    prefix = f"repos/{repo}"
+    data = github_read(f"{prefix}/pulls/{number}")
+    head, base = data["head"], data["base"]
+    require_field(data["number"] == number and base["repo"]["full_name"].lower() == repo
+                  and data["state"] in ("open", "closed") and type(data["merged"]) is bool
+                  and all(valid_sha(ref["sha"]) and label(ref["ref"]) for ref in (head, base)))
+    merged = data["merged"]
+    require_field(merged == bool(data["merged_at"]))
+    if merged:
+        # An open PR may have a synthetic merge_commit_sha. Never count it.
+        require_field(data["state"] == "closed" and valid_sha(data["merge_commit_sha"]))
+        when = datetime.fromisoformat(data["merged_at"].replace("Z", "+00:00"))
+        require_field(when.tzinfo is not None)
+    observation = dict(repository=repo, pr=number, head=head["sha"], branch=head["ref"],
+                       local_branch=(head.get("repo") or {}).get("full_name", "").lower() == repo,
+                       base=base["ref"], base_sha=base["sha"], state="merged" if merged else data["state"],
+                       merge=data["merge_commit_sha"] if merged else None, merged_at=data["merged_at"],
+                       observed_at=int(time.time()), runs=[], runs_available=False)
+    if data["state"] == "open":
+        try:
+            batch = github_read(f"{prefix}/actions/runs?head_sha={head['sha']}&per_page=100")
+            runs = []
+            for run in batch["workflow_runs"]:
+                if run["head_sha"] != head["sha"]:
+                    continue
+                require_field(positive(run["id"]) and positive(run["run_attempt"]) and label(run["event"])
+                              and label(run["status"]) and (run["conclusion"] is None or label(run["conclusion"]))
+                              and (run["head_branch"] is None or label(run["head_branch"])))
+                associated = any(p.get("number") == number for p in run.get("pull_requests", []))
+                runs.append(dict(run=run["id"], attempt=run["run_attempt"], event=run["event"], linked=associated,
+                                 ref=run["head_branch"], status=run["status"], conclusion=run["conclusion"]))
+            observation.update(runs=runs, runs_available=len(runs) == batch["total_count"])
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            pass  # A missing or partial check list cannot establish required CI.
+    return observation
+
+
+def read_receipt(path, item):
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("Choose a regular snapshot file.")
+    with path.open("rb") as stream:
+        data = stream.read(65537)
+    require_field(len(data) <= 65536)
+    try:
+        r = json.loads(data, object_pairs_hook=unique_keys)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid snapshot JSON.") from None
+
+    def fields(obj, required, optional=""):
+        require_field(isinstance(obj, dict) and set(required.split()) <= obj.keys()
+                      and not obj.keys() - set((required + " " + optional).split()))
+
+    fields(r, "version repository pr head base base_sha observed_at source policy",
+           "ticket ci review merge qa retro review_owner")
+    require_field(positive(r["version"]) and r["version"] == 1 and positive(r["pr"])
+                  and all(r.get(k) == item[k] for k in ("repository", "pr", "head", "base", "base_sha", "merge"))
+                  and label(r["source"]) and label(r["policy"]) and positive(r["observed_at"])
+                  and r["observed_at"] <= int(time.time()))
+    if item["merge"]:
+        from datetime import datetime
+        landed = datetime.fromisoformat(item["merged_at"].replace("Z", "+00:00"))
+        require_field(r["observed_at"] >= int(landed.timestamp()))
+    require_field(r.get("review_owner", "controller") in ("local", "controller"))
+    if "ticket" in r:
+        ticket = r["ticket"]
+        fields(ticket, "id state revision comment readback questions scope", "seen")
+        if "seen" in ticket:
+            fields(ticket["seen"], "revision comment")
+            require_field(label(ticket["seen"]["revision"]) and (
+                ticket["seen"]["comment"] is None or label(ticket["seen"]["comment"])))
+        require_field(all(label(ticket[k]) for k in ("id", "revision"))
+                      and (ticket["comment"] is None or label(ticket["comment"]))
+                      and ticket["state"] in ("open", "closed")
+                      and ticket["readback"] in ("pending", "start", "closing", "merge", "close", "closed")
+                      and type(ticket["questions"]) is bool and type(ticket["scope"]) is bool)
+    if "ci" in r:
+        require_field(isinstance(r["ci"], list) and len(r["ci"]) <= 100)
+        seen = set()
+        for run in r["ci"]:
+            fields(run, "run attempt checks")
+            checks = run["checks"]
+            require_field(positive(run["run"]) and run["run"] not in seen and positive(run["attempt"])
+                          and isinstance(checks, dict) and 0 < len(checks) <= 100
+                          and all(label(k) and v in ("success", "failure", "pending", "cancelled", "skipped")
+                                  for k, v in checks.items()))
+            seen.add(run["run"])
+    if "review" in r:
+        review = r["review"]
+        fields(review, "state gate receipt round limit")
+        require_field(review["state"] in ("approved", "pending", "changes", "failed")
+                      and review["gate"] in ("passed", "pending", "failed") and label(review["receipt"])
+                      and positive(review["round"]) and positive(review["limit"]))
+    for key, choices in (("qa", ("pending", "posted", "not-applicable")),
+                         ("retro", ("due", "reviewed", "no-change", "dismissed"))):
+        if key not in r:
+            continue
+        part = r[key]
+        fields(part, "state", "receipt environment" if key == "qa" else "receipt")
+        require_field(item["state"] == "merged" and part["state"] in choices
+                      and all(label(v) for v in part.values())
+                      and (part["state"] in ("pending", "due") or "receipt" in part)
+                      and (part["state"] != "posted" or "environment" in part))
+    return r
+
+
+def ci_result(item, receipt):
+    if not receipt.get("ci") or not item["runs_available"]:
+        return "unknown"
+    observed = {run["run"]: run for run in item["runs"]}
+    result = "passed"
+    for expected in receipt["ci"]:
+        run = observed.get(expected["run"])
+        if (not run or run["attempt"] != expected["attempt"] or run["event"] != "pull_request"
+                or not run["linked"] or run["ref"] != item["branch"]):
+            return "stale"
+        outcomes = set(expected["checks"].values())
+        if outcomes - {"success", "pending"} or run["conclusion"] not in (None, "success"):
+            return "failed"
+        if "pending" in outcomes or run["status"] != "completed" or run["conclusion"] != "success":
+            result = "pending"
+    return result
+
+
+def follow_summary(row):
+    item = json.loads(row["snapshot"])
+    receipt = json.loads(row["receipt"]) if row["receipt"] else {}
+    merged = item["state"] == "merged"
+    current = all(receipt.get(k) == item[k] for k in ("head", "base", "base_sha", "merge"))
+    freshness = "offline" if row["offline"] else "current"
+    now = int(time.time())
+    if freshness == "current" and not merged and any(not 0 <= now - stamp <= FOLLOW_TTL for stamp in (
+            item["observed_at"], receipt.get("observed_at", now))):
+        freshness = "stale"
+    stale = bool(receipt) and not current
+    if stale:
+        receipt = {}
+    ticket, review = receipt.get("ticket", {}), receipt.get("review", {})
+    ci = ci_result(item, receipt)
+    verdict = review.get("state", "unknown")
+    if stale or (not merged and freshness != "current"):
+        ci = verdict = "stale"
+    holds = []
+    if freshness != "current":
+        holds.append(freshness)
+    if stale:
+        holds.append("evidence stale")
+    if ticket.get("questions"):
+        holds.append("unanswered ticket questions")
+    if ticket and not ticket["scope"]:
+        holds.append("scope decision")
+    seen = ticket.get("seen") or {}
+    read_back = (ticket and ticket["readback"] != "pending"
+                 and all(seen.get(k) == ticket[k] for k in ("revision", "comment")))
+    if not read_back or (merged and (ticket["readback"] != "closed" or ticket["state"] != "closed")):
+        holds.append("ticket read-back")
+    request_review = False
+    if item["state"] == "open":
+        if ticket and (ticket["state"] != "open" or ticket["readback"] in ("close", "closed")):
+            holds.append("verify ticket state")
+        if ci != "passed":
+            holds.append("CI " + ci)
+        request_review = not holds and not review and receipt.get("review_owner") == "local"
+        if verdict != "approved" or review.get("gate") != "passed":
+            holds.append("review " + verdict + " / gate " + review.get("gate", "unknown"))
+        if review and review["round"] >= review["limit"] and verdict != "approved":
+            holds.append("review limit")
+    qa, retro = None, None
+    if merged:
+        qa = receipt.get("qa", {}).get("state", "unknown")
+        retro = receipt.get("retro", {}).get("state", "missing capture")
+        if qa not in ("posted", "not-applicable"):
+            holds.append("QA read-back")
+        if retro in ("missing capture", "due"):
+            holds.append("retro " + retro)
+    reference = ("closing candidate" if item["state"] == "open" and not holds
+                 and ticket.get("readback") in ("closing", "merge") else "bare")
+    return dict(**item, freshness=freshness, ci=ci, review=verdict, ticket=ticket.get("id"),
+                evidence=receipt or None, reference=reference, qa=qa, retro=retro, holds=holds, request_review=request_review)
+
+
+def tracked(db, repo, number=None, branch=None):
+    if not repo or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pulls'").fetchone():
+        return []
+    sql = "SELECT * FROM pulls WHERE repo=?"
+    params = [repo]
+    if number is not None:
+        sql += " AND pr=?"
+        params.append(number)
+    if branch is not None:
+        sql += " AND branch=?"
+        params.append(branch)
+    return [follow_summary(row) for row in db.execute(sql + " ORDER BY pr", params)]
+
+
+def follow_text(item):
+    reason = ", ".join(item["holds"]) or "inspect owner evidence"
+    return safe_line(f"#{item['pr']} {item['state']}  {item['branch']}@{item['head'][:10]} → "
+                     f"{item['base']}  {item['ticket'] or 'no ticket'}  ·  {reason}")
+
+
+def branch_pulls(db, root, branch, head=None, dirty=None):
+    # Do not resolve remotes in projects that never opted in. Keep full
+    # receipts out of board JSON, briefs and provider prompts.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pulls'").fetchone():
+        return []
+    if not db.execute("SELECT 1 FROM pulls LIMIT 1").fetchone():
+        return []
+    summaries = []
+    for item in tracked(db, github_origin(root), branch=branch):
+        if not item["local_branch"] or item["branch"] != branch:
+            continue
+        if head is None:
+            head, dirty = snapshot(root)
+        if item["state"] != "open" and item["head"] != head:
+            continue
+        summary = {k: item[k] for k in ("pr", "state", "head", "base", "branch", "freshness", "ci",
+                                       "review", "ticket", "qa", "retro", "holds", "request_review")}
+        if item["head"] != head or dirty is not False:
+            summary["holds"].insert(0, "local head changed" if item["head"] != head else "verify checkout")
+            summary.update(ci="stale", review="stale", request_review=False)
+        summaries.append(summary)
+    return summaries
+
+
+def review_hold(db, root, branch):
+    # No tracked PR on this branch means the normal pre-PR build workflow.
+    items = branch_pulls(db, root, branch)
+    if len(items) > 1:
+        return "Multiple tracked PRs on this branch. Confirm ownership."
+    if items and not items[0]["request_review"]:
+        return follow_text(items[0]) + " · verify review ownership"
+    return None
+
+
+def update_pull(db, repo, args):
+    key = (repo, args.pr)
+    row = db.execute("SELECT * FROM pulls WHERE repo=? AND pr=?", key).fetchone()
+    old = json.loads(row["snapshot"]) if row else None
+    if args.refresh:
+        try:
+            item = github_observation(*key)
+            if old and old["merge"]:
+                # Preserve the base at landing even if main has moved since.
+                require_field(all(old[k] == item[k] for k in ("merge", "head", "base", "merged_at")))
+                item["base_sha"] = old["base_sha"]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError):
+            db.execute("UPDATE pulls SET offline=1 WHERE repo=? AND pr=?", key)
+            db.commit()
+            raise ValueError("GitHub PR unavailable or inconsistent. Previous evidence retained.") from None
+        db.execute("""INSERT INTO pulls(repo,pr,branch,snapshot,offline) VALUES(?,?,?,?,0)
+                      ON CONFLICT(repo,pr) DO UPDATE SET branch=excluded.branch,
+                      snapshot=excluded.snapshot,offline=0""", (*key, item["branch"], json.dumps(item)))
+    else:
+        if not old or row["offline"]:
+            raise ValueError("Refresh this PR from GitHub before importing owner evidence.")
+        receipt = read_receipt(args.import_file, old)
+        if row["receipt"]:
+            previous = json.loads(row["receipt"])
+            if previous == receipt:
+                return
+            if previous["source"] != receipt["source"] or previous["observed_at"] >= receipt["observed_at"]:
+                raise ValueError("Conflicting source or timestamp. Reconcile with the existing owner.")
+            if previous.get("merge") and previous.get("retro", {}).get("state") in ("reviewed", "no-change", "dismissed"):
+                if previous["retro"] != receipt.get("retro"):
+                    raise ValueError("Conflicting retro receipt. Reconcile with the existing owner.")
+        # A review reference belongs to exactly one comparison. Omitting it
+        # later must not silently re-authorize a paid review on the same head.
+        review_id = receipt.get("review", {}).get("receipt")
+        if review_id or receipt.get("review_owner") == "local":
+            for past, in db.execute("SELECT receipt FROM pull_history WHERE repo=? AND pr=?", key):
+                prior = json.loads(past)
+                if "review" not in prior:
+                    continue
+                if not review_id and prior["head"] == receipt["head"]:
+                    raise ValueError("Existing review on this head. Reconcile with its owner first.")
+                if prior["review"]["receipt"] == review_id and any(
+                        prior[k] != receipt[k] for k in ("head", "base", "base_sha", "policy")):
+                    raise ValueError("Review reference belongs to a different comparison.")
+        encoded = json.dumps(receipt)
+        db.execute("INSERT INTO pull_history(repo,pr,receipt) VALUES(?,?,?)", (*key, encoded))
+        db.execute("UPDATE pulls SET receipt=? WHERE repo=? AND pr=?", (encoded, *key))
+    db.commit()
+
+
+def follow(args, directory):
+    number = args.pr
+    writing = args.refresh or args.import_file is not None
+    if (writing or args.history or number is not None) and not positive(number):
+        raise ValueError("Specify a positive PR number.")
+    repo = github_origin()
+    if not repo:
+        raise ValueError("PR tracking requires a GitHub.com origin.")
+    guard = workspace_lock(directory, f"github:{repo}:{number}") if writing else nullcontext()
+    with guard, closing(database(directory, read_only=not writing)) as db:
+        if writing:
+            update_pull(db, repo, args)
+        items = tracked(db, repo, number)
+        if args.history:
+            history = [json.loads(r[0]) for r in db.execute(
+                "SELECT receipt FROM pull_history WHERE repo=? AND pr=? ORDER BY rowid", (repo, number))] if items else []
+            if args.json:
+                print(json.dumps(history))
+            else:
+                for receipt in history:
+                    print(safe_line(f"{receipt['observed_at']} {receipt['source']} {receipt['head'][:10]} "
+                                    f"review {receipt.get('review', {}).get('state', 'unknown')} "
+                                    f"retro {receipt.get('retro', {}).get('state', 'unknown')}"))
+            return
+    if args.json:
+        print(json.dumps(items))
+    else:
+        for item in items:
+            print(follow_text(item))
+            print(safe_line(f"  {item['freshness']} · CI {item['ci']} · review {item['review']} · "
+                            f"{item['reference']} reference"))
+            if item["merge"]:
+                print(safe_line(f"  merge {item['merge'][:10]} · QA {item['qa']} · retro {item['retro']}"))
+        if not items:
+            print("No tracked PRs. Use dev factory follow PR --refresh.")
+
+
+def compare_ledger(rows, path):
+    # A human ledger can suggest outstanding work but cannot prove a merge
+    # or a review. Never follow its paths or store its text.
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("Choose a regular ledger file.")
+    with path.open("rb") as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("Ledger exceeds 1 MiB.")
+    entries, invalid = {}, 0
+    for line in data.decode("utf-8").splitlines():
+        if not re.match(r"^\s*#\d", line):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != 5 or not re.fullmatch(r"#[1-9]\d{0,17}", parts[0]):
+            invalid += 1
+            continue
+        number, ticket, pointer, _, decision = parts
+        state = "pending" if decision == "pending" else "done" if re.fullmatch(
+            r"done \d{4}-\d\d-\d\d(?: \(batch: [^()|\r\n]+\))?", decision) else "unknown"
+        if not ticket or not pointer or pointer == "?" or state == "unknown":
+            invalid += 1
+            state = "unknown"
+        entries.setdefault(int(number[1:]), set()).add((ticket, state))
+    counts = dict(pending=0, done=0, ambiguous=0)
+    for matches in entries.values():
+        state = next(iter(matches))[1] if len(matches) == 1 else "unknown"
+        counts[state if state in counts else "ambiguous"] += 1
+    for row in rows:
+        matches = entries.pop(row["pr"], set())
+        if not matches:
+            continue
+        ticket, state = next(iter(matches))
+        if len(matches) > 1 or (row["ticket"] and ticket != row["ticket"]):
+            state = "unknown"
+        row["ledger"] = state
+        decision = row["retro"] in ("no-change", "reviewed", "dismissed")
+        if state == "unknown" or (state == "done") != decision:
+            row["retro"] = "needs reconciliation"
+        elif state == "pending":
+            row["retro"] = "due"
+        row["holds"] = [h for h in row["holds"] if not h.startswith("retro ")]
+        if row["retro"] in ("due", "needs reconciliation"):
+            row["holds"].append("retro " + row["retro"])
+    return dict(unverified=sorted(entries), invalid_rows=invalid, ledger_counts=counts)
+
+
+def merge_retros(db, args):
+    repo = github_origin()
+    if not repo:
+        raise ValueError("PR tracking requires a GitHub.com origin.")
+    rows = [r for r in tracked(db, repo) if r["state"] == "merged"]
+    comparison = compare_ledger(rows, args.ledger) if args.ledger else {}
+    outstanding = [r["pr"] for r in rows if r["holds"]]
+    if args.json:
+        print(json.dumps(dict(coverage="unknown", merges=rows, outstanding=outstanding, **comparison)))
+    else:
+        print("Tracked merges only · coverage unknown")
+        for row in rows:
+            suffix = "" if any(h.startswith("retro ") for h in row["holds"]) else " · retro " + row["retro"]
+            print(follow_text(row) + suffix)
+        if comparison:
+            print("Ledger · {pending} pending · {done} marked done · {ambiguous} ambiguous".format(
+                **comparison["ledger_counts"]))
+            print(f"{len(comparison['unverified'])} unverified PRs · {comparison['invalid_rows']} invalid rows")
+        print("Outstanding among confirmed merges:", ", ".join(f"#{n}" for n in outstanding) or "none tracked")
+
+
 def retrospective(db, args):
+    if args.merges:
+        return merge_retros(db, args)
     # Multiple retries on one task are different from a recurring problem.
     stats = {}
     for name, runs, failures, tasks, recovered in db.execute("""
@@ -3002,6 +3484,8 @@ def deliver(db, directory, task, head, text, request, mask):
     # The workspace lock spans the send. The DB transaction does not.
     # A crash leaves a durable unconfirmed receipt.
     window, stamp, tool, _review, resend, *flags = request
+    if _review == "1" and (hold := review_hold(db, Path(task["workspace"]), task["branch"])):
+        raise ValueError(hold + ". No review sent.")
     fingerprint = digest(text)
     if resend != "1":
         last = last_delivery(db, task["id"])
@@ -3175,6 +3659,131 @@ def popup_workspaces():
     ids = {stamp for kind, stamp, _ in rows if stamp and kind == "ai"}
     return {Path(os.fsdecode(bytes.fromhex(path[4:])) if path.startswith("hex:") else path).resolve()
             for _, stamp, path in rows if path and stamp in ids}
+
+
+def external_registry(grid):
+    # Read only path= from bounded regular files. Never source shell assignments
+    # or run Git in a directory supplied only by a registry entry.
+    registry = grid / "external-worktrees"
+    if grid.is_symlink() or registry.is_symlink():
+        raise ValueError("Cannot verify a symlinked Agent Grid registry.")
+    entries = {}
+    for file in sorted(registry.glob("*.env")):
+        if not re.fullmatch(r"[1-9][0-9]*", file.stem):
+            continue
+        path = None
+        try:
+            if not file.is_symlink() and file.is_file() and file.stat().st_size <= 16384:
+                with file.open("rb") as stream:
+                    data = stream.read(16385)
+                paths = [os.fsdecode(line[5:]) for line in data.splitlines() if line.startswith(b"path=")]
+                if len(data) <= 16384 and len(paths) == 1 and os.path.isabs(paths[0]) and "\0" not in paths[0]:
+                    path = os.path.normpath(paths[0])
+        except OSError:
+            pass
+        entries.setdefault(path, []).append(file.stem)
+    return entries
+
+
+def inspect_lane(row, common, popups):
+    path = Path(row["path"])
+    holds = row["holds"]
+    if popups is None:
+        holds.append("popup status unknown")
+    elif path in popups:
+        holds.append("agent popup")
+    if not path.is_dir() or path.is_symlink():
+        holds.append("unavailable")
+        return
+    try:
+        def read(*args):
+            return subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+                                  cwd=path, check=True, capture_output=True, timeout=5).stdout
+        if (path / os.fsdecode(read("rev-parse", "--git-common-dir")).rstrip("\n")).resolve() != common:
+            raise ValueError()
+        if not (path / ".git").exists():
+            raise ValueError()
+        status = read("status", "--porcelain=v2", "--branch", "--untracked-files=normal").splitlines()
+        fields = {key: value for key, value in (line[2:].split(b" ", 1) for line in status if line.startswith(b"# "))}
+        if fields[b"branch.oid"].decode() != row["head"] or os.fsdecode(fields[b"branch.head"]) != (row["branch"] or "(detached)"):
+            raise ValueError()
+        row["dirty"] = any(not line.startswith(b"# ") for line in status)
+        if row["dirty"]:
+            holds.append("dirty")
+        if not row["branch"]:
+            holds.append("detached")
+        elif b"branch.upstream" not in fields:
+            holds.append("no upstream")
+        elif b"branch.ab" not in fields:
+            holds.append("upstream unknown")
+        else:
+            ahead, behind = map(int, fields[b"branch.ab"].split())
+            row.update(upstream=os.fsdecode(fields[b"branch.upstream"]), ahead=ahead, behind=-behind)
+            if ahead:
+                holds.append("ahead")
+            if behind:
+                holds.append("behind")
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        holds.append("unavailable")
+
+
+def lane_inventory(root, common):
+    if any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
+        raise ValueError("Unset Git worktree overrides before inspecting lanes.")
+    owner = capabilities(root, common)["owner"]
+    grid = common.parent / ".agent-grid"
+    registry = external_registry(grid) if owner == "agent-grid" else {}
+    try:
+        popups = popup_workspaces()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        popups = None
+    rows = []
+    for record in git("worktree", "list", "--porcelain", "-z").split("\0\0"):
+        if not record:
+            continue
+        fields = {k: v for k, _, v in (line.partition(" ") for line in record.split("\0"))}
+        path = fields["worktree"]
+        branch = fields.get("branch", "").removeprefix("refs/heads/") or None
+        holds = []
+        kind, identity = ("primary", "primary") if not rows else ("linked", "linked:" + digest(path)[:12])
+        ids = registry.pop(path, [])
+        if owner == "agent-grid" and Path(path).parent == grid / "worktrees":
+            name = Path(path).name
+            if re.fullmatch(r"agent-grid-[1-9][0-9]*", name):
+                kind, identity = "slot", "slot:" + name.split("-")[-1]
+                if any((grid / "locks" / (prefix + name + ".lock.json")).exists()
+                       for prefix in ("", "provisioning-")):
+                    holds.append("controller lock")
+        if ids:
+            if kind != "linked" or len(ids) != 1:
+                holds.append("ambiguous registry")
+            else:
+                kind, identity = "external", "external:" + ids[0]
+        if "locked" in fields:
+            holds.append("git lock")
+        row = dict(id=identity, kind=kind, path=path, branch=branch, head=fields.get("HEAD"),
+                   dirty=None, owner=owner, holds=holds)
+        inspect_lane(row, common, popups)
+        rows.append(row)
+    for path, ids in registry.items():
+        for index in ids:
+            rows.append(dict(id="external:" + index, kind="external", owner=owner, path=path,
+                             branch=None, head=None, dirty=None,
+                             holds=["stale registry" if path else "invalid registry"]))
+    return rows
+
+
+def show_lanes(args, root, common):
+    rows = lane_inventory(root, common)
+    if args.json:
+        print(json.dumps(rows))
+        return
+    print("Local worktrees · confirm ownership and running jobs before reuse")
+    for row in rows:
+        state = ", ".join(row["holds"]) or "clean · verify idle"
+        label = row["branch"] or ("detached" if row["head"] else "unknown")
+        print(safe_line(f"{row['id']}  {label}  {(row['head'] or '')[:10]}  ·  {state}"))
+        print(safe_line(f"  {row['path'] or 'unknown path'}  ·  {row['owner']}"))
 
 
 def next_step(args, db, task, event, rev, settings):
@@ -3401,6 +4010,9 @@ def advance(args, directory, common, task, step, rev, signature, fds, mask, stop
                     raise ValueError("Workspace changed. Inspect before resuming.")
                 checks, auto = settings["checks"], settings["automation"]
                 contract = settings["contract"]
+                if step == "review" and (hold := review_hold(db, root, task["branch"])):
+                    print(safe_line(f"{tag} · {hold}. Inspect dev factory follow before resuming."), flush=True)
+                    return 9
                 if step == "review" and contract:
                     last = last_report(db, task["id"], contract)
                     if not last or not last["ok"]:
@@ -3544,6 +4156,9 @@ def board_task(args, row):
     from contextlib import closing
     with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
         db.row_factory = sqlite3.Row
+        pulls = branch_pulls(db, root, branch, row["head"], row["dirty"] != 0)
+        if pulls:
+            row["pulls"] = pulls
         task = db.execute("SELECT * FROM tasks WHERE workspace=? AND branch=? ORDER BY id DESC LIMIT 1",
                           (str(root), branch)).fetchone()
         if task:
@@ -3597,6 +4212,8 @@ def board_rows(args, target=None):
             issue = execution
         elif execution == "running" and issue in ("missing", "incomplete"):
             issue = ""
+        if not issue and any(item["holds"] for item in row.get("pulls", [])):
+            issue = "PR"
         if not issue and row.get("account", {}).get("outcome", "ok") != "ok":
             issue = "account"
         if not issue and row.get("report") and not row["report"]["ok"]:
@@ -3752,6 +4369,7 @@ def board_ui(screen, args):
             text.append("o review project setup · one-time approval")
         if r.get("owner") == "agent-grid":
             text += ["Agent Grid owns dispatch · Enter to visit"]
+        text += [follow_text(item) for item in r.get("pulls", [])]
         if r.get("guarded_merge"):
             text.append("p check PR · project guard dry run")
         if r.get("delivery"):
@@ -3803,13 +4421,13 @@ def board_ui(screen, args):
                   if width >= 75 else f"{tab_count}   {working} active   ! {alerts}")
         put(0, 19, counts, bold)
         put(1, 1, "─" * (width-2), muted)
-        if view in ("Recent", "Setup"):
+        if view in ("Recent", "Setup", "Local lanes", "Cached PRs"):
             lines = [part for line in detail.splitlines()
                      for part in textwrap.wrap(safe_line(line), width-4, drop_whitespace=False)]
             capacity = height - 6
             offset = min(scroll, max(0, len(lines)-capacity))
             put(2, 1, "PROJECT SETUP   ·   " + rows[index]["branch"] if view == "Setup" else
-                "RECENT TASKS   ·   last recorded checks", blue)
+                "RECENT TASKS   ·   last recorded checks" if view == "Recent" else view.upper(), blue)
             for i, line in enumerate(lines[offset:offset+capacity]):
                 put(3+i, 1, line)
             actions = "y save   m manual   c contract   Esc cancel   J/K scroll" if view == "Setup" else "J/K scroll   Esc return   q quit"
@@ -3824,7 +4442,7 @@ def board_ui(screen, args):
         start = 3
         if not rows:
             put(4, 2, "Reading grids…" if loading else ("No matches. Esc resets filters." if all_rows else
-                "No grids open. R recent · dev grid to open a project."), muted)
+                "No grids open. w lanes · P PRs · R recent · dev grid"), muted)
         if rows:
             current = rows[index]
             end = bottom if side else (start if view != "Summary" else min(bottom-3, 3 + max(2, (height-7)//4*2)))
@@ -3872,7 +4490,7 @@ def board_ui(screen, args):
         put(bottom, 1, "─" * (width-2), muted)
         if side:
             nav = "j/k move   / filter   ! attention   Enter visit   d diff   b brief   J/K scroll   Esc reset"
-            actions = "n quick   N detailed   s send   r review   x run/resume   h handoff   v check   R recent   ? help   q quit"
+            actions = "n quick  s send  r review  x run/resume  w lanes  P PRs  f follow  R recent  ? help  q quit"
         else:
             nav = "j/k move  / find  ! focus  Enter go  d diff  b brief" if width >= 58 else "j/k move  / find  Enter go  d diff"
             actions = "n new  s send  r review  h note  v check  ? help  q quit" if width >= 58 else "n new  s send  r review  ? help  q quit"
@@ -4055,7 +4673,7 @@ def board_ui(screen, args):
                     offset, size = position
                     scroll = max(0, offset + {c.KEY_NPAGE: size, c.KEY_PPAGE: -size, "J": 1, "K": -1}[key])
                 continue
-            if view == "Recent":
+            if view in ("Recent", "Local lanes", "Cached PRs"):
                 if key in ("R", "\x1b"):
                     view, scroll = "Summary", 0
                 continue
@@ -4065,6 +4683,11 @@ def board_ui(screen, args):
                     continue
                 if key not in ("y", "m", "c") or not isinstance(position, tuple):
                     continue
+            if key in ("w", "P") and not all_rows and not loading:
+                local = {"repo": str(Path.cwd()), "path": str(Path.cwd())}
+                detail = board_command(local, "factory", "lanes" if key == "w" else "follow")
+                view, scroll = ("Local lanes" if key == "w" else "Cached PRs"), 0
+                continue
             if key == "R":
                 detail = recent_text(recent_tasks())
                 view, scroll = "Recent", 0
@@ -4094,6 +4717,9 @@ INSPECT
 d                Diff since task start, otherwise HEAD
 b                Compact task brief
 R                Recent tasks including closed grids
+w                All local worktrees and reuse holds
+P                Tracked PRs and closeout holds (cached)
+f                Follow or refresh one PR from GitHub
 p                Inspect PR via opt-in project guard
 +                Add a local goal to the queue
 t                View queue, press t again to take a goal
@@ -4119,6 +4745,10 @@ q                Quit"""
                         index = 0 if key == "g" else len(rows)-1 if key == "G" else max(0, min(
                             len(rows)-1, index + (1 if key in ("j", c.KEY_DOWN) else -1)))
                         selected_id = rows[index]["window"]
+                    elif key in ("w", "P"):
+                        detail = board_command(row, "factory", "lanes" if key == "w" else "follow")
+                        view, scroll = ("Lanes" if key == "w" else "Pull requests"), 0
+                        continue
                     elif key in ("d", "b"):
                         new_view = "Diff" if key == "d" else "Brief"
                         if new_view != view:
@@ -4130,6 +4760,14 @@ q                Quit"""
                             notice = "Workspace changed. Select again."
                         else:
                             return row
+                    elif key == "f":
+                        number = prompt("Read GitHub PR number (Enter to refresh, Esc cancel)")
+                        if number and re.fullmatch("[1-9][0-9]*", number) and find_current(row):
+                            detail = board_command(row, "factory", "follow", number, "--refresh")
+                            view, scroll = "Pull requests", 0
+                            continue
+                        if number:
+                            notice = "Check the PR number and workspace."
                     elif key == "p":
                         if not row.get("guarded_merge"):
                             notice = "Enable guarded_merge in a trusted local profile first."
@@ -4234,12 +4872,22 @@ def main():
         args.lane = [p.resolve() for p in args.lane]
     if action == "report":
         args.check = args.check.resolve()
+    if action == "retro" and args.ledger:
+        if not args.merges:
+            raise ValueError("Use --ledger with retro --merges.")
+        args.ledger = args.ledger.absolute()
+    if action == "follow" and args.import_file:
+        args.import_file = args.import_file.absolute()
     os.chdir(root)
     common = Path(git("rev-parse", "--git-common-dir")).resolve()
     linked = Path(git("rev-parse", "--git-dir")).resolve() != common
     original_mask = os.umask(0o077)
     if action == "onboard" or (action == "run" and not profile_path(common).exists()):
         return onboard(args, root, common)
+    if action == "lanes":
+        return show_lanes(args, root, common)
+    if action == "follow":
+        return follow(args, state_directory(common))
     context = project(args, root, common, linked)
     if context is None:
         return
@@ -4352,6 +5000,9 @@ def main():
             return run_check(db, args, task, settings["checks"], original_mask)
         report = evidence(db, task, settings["checks"])
         if action == "status":
+            pulls = branch_pulls(db, root, branch, report["head"], report["dirty"])
+            if pulls:
+                report["pulls"] = pulls
             report["execution"] = execution_status(db, task, settings)
             report["size"] = safe_size(task["workspace"], task["base"], settings["contract"],
                                        report["head"], report["dirty"])
@@ -4362,6 +5013,8 @@ def main():
             else:
                 print(f"#{task['id']}  {task['mode']}  {task['goal']}")
                 print(branch, report["head"][:10], "dirty" if report["dirty"] else "clean")
+                for item in pulls:
+                    print(follow_text(item))
                 if report["execution"]:
                     print(safe_line("Automation {step} · {state} {detail}".format(**report["execution"])))
                 if report["delivery"]:
@@ -4449,6 +5102,9 @@ dev() {
             echo -e "  ${BLUE}dev factory onboard${NC} Review one-time project setup (--preview, --manual or --contract)"
             echo -e "  ${BLUE}dev factory report --check <f>${NC} Check a lane report against the delivery contract (--json)"
             echo -e "  ${BLUE}dev factory account${NC}          Check the signed-in GitHub login before a gh write (--json)"
+            echo -e "  ${BLUE}dev factory lanes${NC}            Inspect worktrees and reuse holds (--json)"
+            echo -e "  ${BLUE}dev factory follow <PR>${NC}      Read cached PR evidence (--refresh or --import FILE)"
+            echo -e "  ${BLUE}dev factory retro --merges${NC}   Show outstanding QA and retros for tracked merges"
             echo -e "  ${BLUE}dev factory --help${NC}  Queue tasks, run checks, resume work and review results"
             echo -e "  ${BLUE}dev agent status${NC}   Each tab's agent (working, idle, waiting, dead) and conversation (--json)"
             echo -e "                     --lanes shows tool, HEAD and tracking counts; --attention filters actionable tabs"

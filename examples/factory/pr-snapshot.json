@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "source": "project-controller",
+  "observed_at": 1767225600,
+  "repository": "example/app",
+  "pr": 42,
+  "head": "1111111111111111111111111111111111111111",
+  "base": "main",
+  "base_sha": "2222222222222222222222222222222222222222",
+  "policy": "delivery-v2",
+  "ticket": {
+    "id": "APP-17",
+    "state": "open",
+    "revision": "r3",
+    "comment": "c12",
+    "seen": {"revision": "r3", "comment": "c12"},
+    "scope": true,
+    "questions": false,
+    "readback": "merge"
+  },
+  "ci": [{"run": 710, "attempt": 2, "checks": {"unit": "success", "integration": "success"}}],
+  "review": {"state": "approved", "gate": "passed", "receipt": "review-308", "round": 2, "limit": 4}
+}

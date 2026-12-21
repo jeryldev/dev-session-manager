@@ -137,6 +137,22 @@ In a standalone repo, queue several goals with `dev factory queue 'Fix totals' '
 and run `dev factory take 1` in a free worktree. Run `dev factory recent` even
 after closing tmux.
 
+### Inspect lanes and follow pull requests
+
+In the factory board, `w` shows [local worktrees](docs/factory.md#inspect-worktrees-before-a-handoff)
+even when they have no open tab. Press `f` and enter a GitHub PR number to
+refresh it, or `P` to see cached PRs. The board never polls GitHub in the background.
+
+```sh
+dev factory lanes
+dev factory follow 42 --refresh
+dev factory retro --merges
+```
+
+[Follow a pull request](docs/factory.md#follow-a-pull-request) to reconcile
+CI, ticket read-back, QA and existing review and retro receipts. Tracking is
+optional. The project keeps control of merge, assignments and workspace reuse.
+
 ### Run a local build through review
 
 Press **prefix + F**, select a workspace and press `o` for [one-time setup](docs/factory.md#one-time-project-setup).

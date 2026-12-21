@@ -21,6 +21,8 @@ if F is already in use.
 | `n` | Enter one observable goal. Choose `l` for local only, `s` to send to the displayed agent if offered, or Esc to cancel |
 | `N` | Define a separate goal, acceptance criterion, playbook, mode and risk |
 | `+`, `t` | Add a local goal or show this clone's queue. Press `t` again and enter its number to take it locally |
+| `w` | [Inspect all local worktrees](#inspect-worktrees-before-a-handoff) in this clone, including ones without a tab |
+| `P`, `f` | [Read cached PRs](#follow-a-pull-request) or enter a PR number to refresh it from GitHub |
 | `R` | Inspect the most recent task per worktree and branch, including work outside open grids |
 | `b`, `d` | Read the compact brief or inspect a diff. Press the same key again for the summary |
 | `p` | Ask the project's existing merge guard to check a PR after confirmation, if enabled |
@@ -295,6 +297,123 @@ local hints. They do not prove authentication, live assignments or PR readiness.
   the guard's exit code. Read its output for queued, merged or blocked states.
   The board never runs this on refresh. DSM does not dispatch RCL, enqueue a PR,
   post comments or grant approval.
+
+## Inspect worktrees before a handoff
+
+Run `dev factory lanes` in any worktree or press `w` on the board. Add
+`--json` for a local inventory without tmux. The list includes linked worktrees
+with no open tab. It reports dirty files, detached heads, Git locks, missing paths,
+upstream differences, known DSM agent popups and registry conflicts. It uses the
+last fetched refs. It never fetches, assigns, switches or deletes anything.
+
+In an Agent Grid checkout, external worktree 4 and numbered slot 4 have different
+identities. DSM reads the path fields in the default `.agent-grid/external-worktrees`
+registry and checks them against Git. A path found only in the registry gets a
+hold. DSM also recognizes numbered paths under `.agent-grid/worktrees` and
+checks for slot and provisioning lock files. Custom roots and worker leases
+require the project's controller. Treat these labels as local observations.
+A clean tree can still have a running job, open PR, ignored files or local-only
+commits. Check the owner before reusing it.
+
+For the next independent assignment, let the owner verify completion, select
+the base, refresh dependencies and handle any database changes. Start the new
+task on its own branch with a fresh session. Continue interrupted work through
+its existing task. DSM never creates an overflow worktree or takes over a queue.
+
+With no grids open, `w` and `P` use the directory where you opened the board.
+Press Esc to return. With an open grid, they use the selected row.
+
+## Follow a pull request
+
+```sh
+dev factory follow 42 --refresh               # explicit GitHub read
+dev factory follow 42                         # cached view
+dev factory follow 42 --import /tmp/pr42.json # trusted controller snapshot
+dev factory follow 42 --history --json        # accepted snapshot history
+dev factory follow --json                     # all tracked PRs in this clone
+dev factory retro --merges                    # outstanding closeout work
+```
+
+Use a GitHub.com `origin` with HTTPS or SSH and an authenticated `gh` for
+refresh. An SSH remote like `git@work:owner/repo.git` also works with an
+explicit `Host work` and `HostName github.com` in your SSH config. DSM
+doesn't run SSH or evaluate includes, wildcards or commands. In the board press `f`, type a PR number and press Enter.
+DSM reads the PR and, while open, up to 100 GitHub Actions runs for that SHA.
+Press `P` to inspect the cache. Browsing, status, imports and retros do no
+network polling and launch no models. Board and task summaries only associate
+same-repository head branches. A fork PR remains visible in `follow`.
+
+Each PR is tracked by repository and number in the clone's existing SQLite
+store. Refresh retains the last observation if GitHub is unavailable and marks
+it offline. Open PR evidence expires after 30 minutes. A new head, base name
+or base SHA invalidates earlier evidence. Run IDs, attempts, events and refs
+stay separate. A push or tag run sharing the commit cannot satisfy a PR check.
+A missing Actions response, truncated list or unlinked run cannot prove CI.
+The project supplies the required checks and policy. DSM cannot infer branch
+protection or verify the truth of a human's report.
+
+### Import an owner snapshot
+
+Use the [version 1 example](../examples/factory/pr-snapshot.json) as the format
+for a trusted controller export. Replace the example values with observed facts.
+The import is optional. There is no need to create a DSM task or configure a
+second tracker. Use a regular JSON file of at most 64 KiB outside the checkout.
+Never include credentials, comment bodies, raw reviews or pane contents.
+
+| Fields | Meaning |
+|---|---|
+| `version`, `repository`, `pr`, `head`, `base`, `base_sha` | Version 1, lowercase owner/repo and the exact identity from `follow PR --json`. For a landed PR include its actual `merge` SHA too. |
+| `source`, `observed_at`, `policy` | Stable owner, Unix seconds at observation and the policy revision applied. Use a newer timestamp for each changed snapshot. |
+| `ticket` | Issue ID, `open` or `closed`, acceptance revision, latest comment ID or null, and the revision and comment actually seen by the reader. `scope` confirms full coverage. `questions` flags unresolved questions. |
+| `ticket.readback` | Use `pending` until verified. Record `start` before implementation, `closing` before a closing keyword, `merge` before integration, `close` before manual closure and `closed` after reading the closed ticket. |
+| `ci` | Each required Actions run names its ID, attempt and required checks. Results are `success`, `failure`, `pending`, `cancelled` or `skipped`. Only success counts. |
+| `review` | Existing review state (`pending`, `changes`, `failed`, `approved`), gate (`pending`, `failed`, `passed`), receipt reference, round and limit. |
+| `qa` | After merge, use `pending`, `posted` with receipt and environment, or `not-applicable` with a reason reference. |
+| `retro` | After merge, use `due` or supply a receipt for `reviewed`, `no-change` or `dismissed`. |
+
+Send the full current snapshot each time. Optional sections left out are unknown.
+DSM rejects mismatched identities, conflicting sources, older or contradictory
+observations and unsupported fields. An identical replay leaves history unchanged.
+A ticket with new comments or revised acceptance needs a fresh read-back. Use
+a bare ticket reference until the owner confirms closure is appropriate.
+A closing candidate still requires the project's actual merge guard.
+
+On a tracked branch, supervised runs pause before a paid review (exit 9) if
+evidence is stale, incomplete, already reviewed or owned by another workflow.
+Only a standalone project explicitly delegating review can set
+`"review_owner": "local"` with no existing review and current passing CI,
+a clean matching head and confirmed ticket scope. Then use `dev factory resume`
+to continue the saved checkpoint. Existing managed-project restrictions still
+apply. Untracked pre-PR work uses the usual local workflow.
+
+### Reconcile one retro per merge
+
+Only GitHub's confirmation of a merge counts. An open PR can have a synthetic
+merge SHA. Queued work, a closed unmerged PR and a release each mean different
+things. For a confirmed merge, have the existing owner check the ticket for
+the PR's QA steps before posting them once, include the environment and PR
+link, and read back the closed ticket. Import that owner's existing decision.
+
+`dev factory retro --merges --json` carries outstanding PR numbers across
+worktree changes. Missing capture, due, no-change and dismissed outcomes remain
+distinct. Coverage is unknown because tracking is explicit. DSM never posts
+comments, closes an issue, enqueues a merge, launches another retro or cleans up
+a worktree. The original `dev factory retro --json` report is unchanged.
+
+To compare an existing per-project list without writing to it, run
+`dev factory retro --merges --ledger FILE`. Supply only a ledger for this
+repository. The file must be regular UTF-8 text up to 1 MiB. Use one row per PR.
+
+```text
+#42 | APP-17 | plan.md | 2026-01-01T10:00Z | pending
+#43 | APP-18 | plan.md | 2026-01-01T10:03Z | done 2026-01-02 (batch: weekly.md)
+```
+
+The batch annotation is optional. DSM counts duplicate rows once and ignores
+headings. It never opens referenced files. A done marker alone cannot confirm
+a retro. Conflicting rows, a mismatched ticket or a decision without a matching
+receipt need reconciliation. PRs without a confirmed merge are listed separately
+as unverified. The comparison lives only for this invocation.
 
 ## Start where the work will happen
 
