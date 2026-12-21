@@ -1828,6 +1828,7 @@ UNTRACKED_LIMIT = (2000, 16 * 1024 * 1024)  # files and bytes counted per size r
 PLACEHOLDER = re.compile(r"<[^<>\n]*>")  # template text, never evidence
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")  # a GitHub login, as the contract and gh give it
 REPORT_HEADINGS = ("Outcome", "Proof", "Bug-class checklist", "What changed", "Owner questions", "Open items")
+REPORT_TITLES = {name.casefold() for name in REPORT_HEADINGS}
 STANDARD_CONTRACT = {
     "size_limit": 600,
     "report": ["Plan", "RED", "Mutations", "Property tests", "Verification", "Test compile or Build",
@@ -1898,6 +1899,9 @@ def parser():
     start = command("run", "run the current build task or assign queued goals to linked worktrees")
     resume = command("resume", "continue a saved run without repeating completed steps")
     for cmd in (start, resume):
+        cmd.epilog = ("With a delivery contract, incomplete builder output holds review (exit 6). "
+                      "Run dev factory report --check FILE on the corrected report outside the worktree, "
+                      "then dev factory resume.")
         cmd.add_argument("--lane", type=Path, action="append", default=[], help="worktree path (repeatable)")
         cmd.add_argument("--dry-run", action="store_true", help="preview without claiming tasks or running commands")
         cmd.add_argument("--through", choices=("build", "checks", "review"), default="review")
@@ -1923,6 +1927,8 @@ def parser():
     retro = command("retro", "summarize repeated failures, recoveries and lessons for this repository")
     status = command("status", "show the current task and evidence")
     lane_report = command("report", "check a final lane report against the delivery contract")
+    lane_report.description = ("Check the last lane report (up to 4 MiB). Put proof labels under Proof "
+                               "and numbered answers under Bug-class checklist. Missing evidence exits 6.")
     lane_report.add_argument("--check", type=Path, required=True, metavar="FILE")
     lane_report.add_argument("--json", action="store_true")
     command("account", "check the signed-in GitHub login against the delivery contract").add_argument(
@@ -2320,12 +2326,15 @@ def setup_text(plan):
     return safe_lines(lines)
 
 
-def save_setup(root, common, manual, approval, contract=False):
+def save_setup(root, common, manual, approval, contract=False, *, add_contract=False):
     plan = onboarding_plan(root, common, manual, contract)
     if plan["state"] == "configured":
         raise ValueError("Profile already exists. Nothing overwritten.")
     if plan["approval"] != approval:
         raise ValueError("Setup changed or approval does not match. Preview again with dev factory onboard.")
+    # The interactive 'c' approves exactly the displayed plan plus this fixed option.
+    if add_contract:
+        plan["proposal"]["contract"] = "standard"
     path = profile_path(common)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Publish a complete private file only if no other setup won the race.
@@ -2359,8 +2368,7 @@ def onboard(args, root, common):
         if answer in ("y", "yes"):
             save_setup(root, common, manual, plan["approval"], contract)
         elif answer == "c" and not contract:
-            plan = onboarding_plan(root, common, manual, True)
-            save_setup(root, common, manual, plan["approval"], True)
+            save_setup(root, common, manual, plan["approval"], add_contract=True)
         else:
             print("Cancelled. Nothing saved.")
     else:
@@ -2555,6 +2563,7 @@ def evidence(db, task, configured, current=None):
 def render(db, task, report, guidance, settings, review, full=False, automated=False):
     mode = "review" if review else task["mode"]
     managed = settings["owner"] == "agent-grid"
+    standalone_build = mode == "build" and standalone_workflow(settings)
     steps = [f"# Task {task['id']} · {task['goal']}"]
     if task["acceptance"] != task["goal"]:
         steps += ["", "Acceptance", task["acceptance"]]
@@ -2569,7 +2578,9 @@ def render(db, task, report, guidance, settings, review, full=False, automated=F
         steps.append("Use the project's rcl-converge workflow and current enforced PR evidence. Do not duplicate a council run.")
     if automated:
         steps.append("Reproduce, test and implement locally. Leave edits for the scheduler to verify and review. Do not commit, publish or launch other agents.")
-    elif not managed or mode != "build":
+    elif mode == "build" and settings["learning_marker"]:
+        steps.append("Learning mode is active. Confirm coach or teach mode before making changes.")
+    elif standalone_build or mode != "build":
         steps.append(MODES[mode])
     steps += ["", "Read the applicable project guidance before planning. Resolve conflicts with the owner."]
     steps.extend("- " + name for name in guidance)
@@ -2577,9 +2588,9 @@ def render(db, task, report, guidance, settings, review, full=False, automated=F
         steps += ["", f"Playbook · {task['kind']}", PLAYBOOKS[task["kind"]]]
     if mode == "review":
         steps.append("Inspect existing evidence for the playbook. Do not implement, commit or publish changes.")
-    elif not managed and task["risk"] == "high" and not automated:
+    elif standalone_build and task["risk"] == "high" and not automated:
         steps.append("Identify failure modes, rollback and invariant tests. Require an independent review before release.")
-    elif not managed and task["risk"] == "medium":
+    elif standalone_build and task["risk"] == "medium":
         steps.append("Write a test specification before implementation. Verify it independently after the change.")
     if settings["workflow"]:
         steps.append("Project workflow (apply only the steps allowed by this task mode)")
@@ -2606,7 +2617,7 @@ def render(db, task, report, guidance, settings, review, full=False, automated=F
     if lessons:
         steps += ["", "Reviewed project lessons"]
         steps.extend(f"- #{r[0]} {r[1]}" for r in lessons)
-    contract = settings.get("contract")
+    contract = brief_contract(settings, mode)
     if contract:
         steps += ["", contract_text(contract, task, mode, automated)]
     if automated:
@@ -2617,6 +2628,18 @@ def render(db, task, report, guidance, settings, review, full=False, automated=F
         steps += ["", "Return what changed, what you actually verified, remaining risks and the next step."]
     steps.append("Stop before publishing or merging unless explicitly authorized.")
     return "\n".join(steps)
+
+
+def standalone_workflow(settings):
+    return (settings["owner"] == "local" and not settings["learning_marker"]
+            and not settings["harness"] and not settings["rcl"])
+
+
+def brief_contract(settings, mode):
+    # Learning and externally managed lanes already have their own instructions.
+    if mode in ("coach", "teach") or not standalone_workflow(settings):
+        return None
+    return settings["contract"]
 
 
 def notes_ignored(workspace, folder):
@@ -2632,6 +2655,9 @@ def notes_ignored(workspace, folder):
 def contract_text(contract, task, mode, automated=False):
     """The delivery contract section of a brief. Automated and review briefs stay compact."""
     lines = []
+    if automated:
+        lines.append("Return the lane report on stdout. For steps owned by the scheduler or still pending, "
+                     "use n/a with the reason. Do not repeat them or claim they passed.")
     if not automated and mode != "review":
         account = contract["account"]
         gate = (f"run dev factory account right before each gh write, and stop on a non-zero exit. "
@@ -2661,7 +2687,8 @@ def contract_text(contract, task, mode, automated=False):
                          "Keep private notes out of the repository until it is.")
         lines.append("")
     if contract["bug_classes"]:
-        lines.append("Bug-class checklist (answer each: applies, and how it is covered, or not applicable, and why)")
+        lines.append("Bug-class checklist (inspect each, report concrete findings only)" if mode == "review" else
+                     "Bug-class checklist (answer each: applies, and how it is covered, or not applicable, and why)")
         lines.extend(f"{i}. {name}" for i, name in enumerate(contract["bug_classes"], 1))
     if mode == "review":
         return "\n".join(lines)
@@ -2680,21 +2707,48 @@ def plain_heading(line):
     return re.sub(r"[*_`]+", "", line).strip()
 
 
+def report_sections(text):
+    """Read direct section bodies, ignoring fenced examples and later sibling headings."""
+    sections = {}
+    report_level = current = fence = None
+    for line in text.splitlines():
+        if fence:
+            if fence.fullmatch(line):
+                fence = None
+            continue
+        if marker := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+            fence = re.compile(r" {0,3}" + marker[1][0] + "{%d,}" % len(marker[1]) + r"\s*")
+            continue
+        heading = re.match(r"^ {0,3}(#{1,6})\s+(.+)", line)
+        if not heading:
+            if current is not None:
+                current.append(line.strip())
+            continue
+        current = None
+        level = len(heading[1])
+        title = plain_heading(heading[2].rstrip("# ")).casefold()
+        if re.match(r"lane report\b", title):
+            sections = {}
+            report_level = level
+        elif report_level is not None and level <= report_level:
+            report_level = 6  # ignore everything until the next report
+        else:
+            name = re.sub(r"\s+\(.*\)$", "", title)
+            if name in REPORT_TITLES:
+                current = sections[name] = []
+    return sections
+
+
 def check_report(text, contract):
-    """Return the gaps in a lane report as (kind, item, reason) tuples. Only the last report counts."""
-    lines = text.splitlines()
-    heading = re.compile(r"^ {0,3}#{1,6}\s+(.*?)\s*#*\s*$")
-    starts = [i for i, line in enumerate(lines)
-              if (m := heading.match(line)) and plain_heading(m[1]).casefold().startswith("lane report")]
-    block = lines[starts[-1]:] if starts else lines
-    titles = [(i, plain_heading(m[1]).casefold()) for i, line in enumerate(block) if (m := heading.match(line))]
+    """Return the gaps in a lane report as (kind, item, reason) tuples."""
+    sections = report_sections(text)
     gaps = []
     for name in REPORT_HEADINGS:
-        if not any(title.startswith(name.casefold()) for _, title in titles):
+        if name.casefold() not in sections:
             gaps.append(("heading", name, f"no '### {name}' heading"))
     for label in contract["report"]:
         pattern = re.compile(r"^\s*(?:[-*+]|\d+[.)])?\s*[*_]*\s*" + re.escape(label) + r"\s*[*_]*\s*:[*_]*(.*)$", re.I)
-        found = next((m for line in block if (m := pattern.match(line))), None)
+        found = next((m for line in sections.get("proof", ()) if (m := pattern.match(line))), None)
         value = PLACEHOLDER.sub("", found[1]).strip() if found else ""
         if not found:
             gaps.append(("proof", label, f"no '- {label}:' line"))
@@ -2702,13 +2756,8 @@ def check_report(text, contract):
             gaps.append(("proof", label, "empty; give the evidence on the same line or n/a: <reason>"))
         elif re.fullmatch(r"n/?a\W*", value, re.I):
             gaps.append(("proof", label, "n/a needs a reason: n/a: <reason>"))
-    section = []
-    for index, title in titles:
-        if title.startswith("bug-class checklist"):
-            end = next((i for i, _ in titles if i > index), len(block))
-            section = block[index + 1:end]
     answered = set()
-    for line in section:
+    for line in sections.get("bug-class checklist", ()):
         m = re.match(r"^\s*(?:[-*+]\s*)?[*_]*(\d{1,3})[.)][*_]*\s+(.*)$", line)
         answer = m and PLACEHOLDER.sub("", m[2])
         # An answer word with some reason after it; a bare n/a explains nothing.
@@ -2717,6 +2766,22 @@ def check_report(text, contract):
     for number, name in enumerate(contract["bug_classes"], 1):
         if number not in answered:
             gaps.append(("bug-class", str(number), safe_line(name) + ": answer applies, how | not applicable, because"))
+    return gaps
+
+
+def record_report(db, task, contract, data):
+    if len(data) > REPORT_LIMIT:
+        gaps = [("report", "size", "Builder output exceeds 4 MiB.")]
+        fingerprint = None
+    else:
+        gaps = check_report(data.decode("utf-8", "replace"), contract)
+        fingerprint = hashlib.sha256(data).hexdigest()
+    if task:
+        # Evidence, not content: the digest and the names of the gaps.
+        db.execute("INSERT INTO reports(task,digest,ok,missing,gaps,contract,recorded) VALUES(?,?,?,?,?,?,?)",
+                   (task["id"], fingerprint, int(not gaps), len(gaps),
+                    json.dumps([f"{kind}:{item}" for kind, item, _ in gaps]),
+                    digest(json.dumps(contract, sort_keys=True)), int(time.time())))
     return gaps
 
 
@@ -2730,14 +2795,8 @@ def report_check(db, args, task, contract):
         data = f.read(REPORT_LIMIT + 1)
     if len(data) > REPORT_LIMIT:
         raise ValueError("Report larger than 4 MiB. Check the final report only.")
-    gaps = check_report(data.decode("utf-8", "replace"), contract)
-    if task:
-        # Evidence, not content: the digest and the names of the gaps.
-        db.execute("INSERT INTO reports(task,digest,ok,missing,gaps,contract,recorded) VALUES(?,?,?,?,?,?,?)",
-                   (task["id"], hashlib.sha256(data).hexdigest(), int(not gaps), len(gaps),
-                    json.dumps([f"{kind}:{item}" for kind, item, _ in gaps]),
-                    digest(json.dumps(contract, sort_keys=True)), int(time.time())))
-    else:
+    gaps = record_report(db, task, contract, data)
+    if not task:
         print("Not recorded: no task on this branch.", file=sys.stderr)
     if args.json:
         print(json.dumps(dict(ok=not gaps, recorded=bool(task),
@@ -2749,14 +2808,22 @@ def report_check(db, args, task, contract):
     return 6 if gaps else 0
 
 
-def last_report(db, task):
+def last_report(db, task, contract):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reports'").fetchone():
         return None
-    row = db.execute("SELECT digest,ok,missing,gaps,recorded FROM reports WHERE task=? ORDER BY id DESC LIMIT 1",
+    row = db.execute("SELECT digest,ok,missing,gaps,recorded,contract FROM reports WHERE task=? ORDER BY id DESC LIMIT 1",
                      (task,)).fetchone()
     if not row:
         return None
-    return dict(row, ok=bool(row["ok"]), gaps=json.loads(row["gaps"]))
+    result = dict(row)
+    stale = result.pop("contract") != digest(json.dumps(contract, sort_keys=True))
+    return dict(result, ok=bool(row["ok"]) and not stale, stale=stale, gaps=json.loads(row["gaps"]))
+
+
+def report_text(last):
+    if last["stale"]:
+        return "Report stale · contract changed"
+    return "Report OK" if last["ok"] else f"Report incomplete · {last['missing']} missing"
 
 
 ACCOUNT_TIMEOUT = 8
@@ -2786,20 +2853,30 @@ def read_login(expected):
     return ("ok" if login.casefold() == expected.casefold() else "mismatch"), login, ""
 
 
-def account_check(db, args, task, contract):
+def account_check(directory, args, workspace, contract):
     expected = (contract or {}).get("account")
+    branch = branch_name()
+    # Pin the task before the query. A missing or unreadable store cannot gate gh.
+    task = None
+    warning = "no task on this branch."
+    try:
+        with closing(database(directory, read_only=True)) as db:
+            task = db.execute("SELECT id FROM tasks WHERE workspace=? AND branch=? ORDER BY id DESC LIMIT 1",
+                              (workspace, branch)).fetchone()
+    except (OSError, sqlite3.Error):
+        warning = "the task store could not be read."
     outcome, login, reason = read_login(expected)
-    recorded = bool(task)
+    recorded = False
     if task:
         try:
-            db.execute("INSERT INTO accounts(task,expected,actual,outcome,recorded) VALUES(?,?,?,?,?)",
-                       (task["id"], expected, login, outcome, int(time.time())))
-        except sqlite3.Error:
-            # gh has already answered: a locked or read-only store must not hide the result or change the exit.
-            recorded = False
-            print("Not recorded: the task store could not be written.", file=sys.stderr)
-    else:
-        print("Not recorded: no task on this branch.", file=sys.stderr)
+            with closing(database(directory)) as db, db:
+                db.execute("INSERT INTO accounts(task,expected,actual,outcome,recorded) VALUES(?,?,?,?,?)",
+                           (task["id"], expected, login, outcome, int(time.time())))
+            recorded = True
+        except (OSError, sqlite3.Error):
+            warning = "the task store could not be written."
+    if not recorded:
+        print("Not recorded: " + warning, file=sys.stderr)
     if args.json:
         print(json.dumps(dict(ok=outcome == "ok", outcome=outcome, expected=expected, actual=login,
                               recorded=recorded)))
@@ -2812,16 +2889,23 @@ def account_check(db, args, task, contract):
     return 0 if outcome == "ok" else 7 if outcome == "mismatch" else 8
 
 
-def last_account(db, task):
+def last_account(db, task, contract):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
         return None
     row = db.execute("SELECT expected,actual,outcome,recorded FROM accounts WHERE task=? ORDER BY id DESC LIMIT 1",
                      (task,)).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    expected = (contract or {}).get("account")
+    if (row["expected"] or "").casefold() != (expected or "").casefold():
+        return dict(row, outcome="stale")
+    return dict(row)
 
 
 def account_text(last):
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last["recorded"]))
+    if last["outcome"] == "stale":
+        return safe_line(f"Account stale · expected login changed · {when}")
     if last["outcome"] == "ok":
         return safe_line(f"Account OK · {last['actual']} · {when}")
     if last["outcome"] == "mismatch":
@@ -3064,8 +3148,7 @@ def require_local_build(args, root, common):
         raise ValueError(f"{root} is not a worktree root in this clone.")
     linked = Path(local).resolve() != common
     settings, guidance, missing = project(args, root, common, linked)
-    if (settings["owner"] != "local" or settings["harness"] or settings["rcl"]
-            or settings["mode"] != "build" or settings["learning_marker"]):
+    if settings["mode"] != "build" or not standalone_workflow(settings):
         raise ValueError("Local automation disabled for managed workflows and learning or review modes.")
     if not settings["automation"]:
         raise ValueError("Configure automation and named checks in dev factory profile first.")
@@ -3252,6 +3335,44 @@ def invoke(argv, root, prompt, output, fds, mask, stop):
         raise ValueError("Interrupted. Inspect partial work before resume --retry.")
 
 
+def invoke_capture(argv, root, prompt, limit, fds, mask, stop):
+    """Drain stdout while sending stdin. Keep one overflow byte, never a raw output file."""
+    import select
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    done = threading.Event()
+
+    def drain(stream):
+        data = bytearray()
+        while True:
+            # A stray descendant may keep stdout open after the adapter exits.
+            # Read completion *before* polling. The last write can arrive between
+            # a timeout and this thread waking up to see the adapter has exited.
+            finished = done.is_set()
+            if not select.select([stream], [], [], 0 if finished else .2)[0]:
+                if finished:
+                    break
+                continue
+            chunk = os.read(stream.fileno(), 65536)
+            if not chunk:
+                break
+            data.extend(chunk[:limit + 1 - len(data)])
+            if finished and len(data) > limit:
+                break
+        return data
+
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stream, ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(drain, stream)
+        try:
+            with os.fdopen(writer, "wb") as output:
+                code = invoke(argv, root, prompt, output, fds, mask, stop)
+        finally:
+            done.set()
+        return code, result.result()
+
+
 def advance(args, directory, common, task, step, rev, signature, fds, mask, stop):
     root = Path(task["workspace"])
     tag = f"#{task['id']} {task['branch']}"
@@ -3279,6 +3400,13 @@ def advance(args, directory, common, task, step, rev, signature, fds, mask, stop
                 if revision(root) != rev:
                     raise ValueError("Workspace changed. Inspect before resuming.")
                 checks, auto = settings["checks"], settings["automation"]
+                contract = settings["contract"]
+                if step == "review" and contract:
+                    last = last_report(db, task["id"], contract)
+                    if not last or not last["ok"]:
+                        issue = report_text(last) if last else "Report missing"
+                        print(safe_line(f"{tag} · {issue}. Run dev factory report --check FILE, then resume."), flush=True)
+                        return 6  # keep review ready, without a second build or check run
                 name = step[6:] if checking else None
                 argv = checks[name] if checking else auto[step]
                 runner = Path(argv[0]).name
@@ -3292,7 +3420,10 @@ def advance(args, directory, common, task, step, rev, signature, fds, mask, stop
                 elif step == "build":
                     report = evidence(db, task, checks)
                     prompt = render(db, task, report, guidance, settings, False, automated=True)
-                    code = invoke(argv, root, prompt, subprocess.DEVNULL, fds, mask, stop)
+                    if contract:
+                        code, data = invoke_capture(argv, root, prompt, REPORT_LIMIT, fds, mask, stop)
+                    else:
+                        code = invoke(argv, root, prompt, subprocess.DEVNULL, fds, mask, stop)
                 else:
                     # Fresh process, no builder output, handoffs or prior review opinions.
                     prompt = "\n".join([
@@ -3301,14 +3432,12 @@ def advance(args, directory, common, task, step, rev, signature, fds, mask, stop
                         "Acceptance: " + task["acceptance"] if task["acceptance"] != task["goal"] else "",
                         "Inspect git diff " + task["base"] + " and untracked files against the goal.",
                         "Check correctness, regressions, tests and simplifications. Do not edit or dispatch.",
+                        contract_text(contract, task, "review") if contract else "",
                         "Local checks passed: " + ", ".join(checks),
                         "Reply on one line only: APPROVE or CHANGES: <file, line, failure and reproduction>.",
                     ])
-                    with tempfile.TemporaryFile() as out:
-                        code = invoke(argv, root, prompt, out, fds, mask, stop)
-                        out.seek(0)
-                        raw = out.read(2049)
-                        verdict = raw.decode("utf-8").strip() if len(raw) <= 2048 else ""
+                    code, raw = invoke_capture(argv, root, prompt, 2048, fds, mask, stop)
+                    verdict = raw.decode("utf-8").strip() if len(raw) <= 2048 else ""
                 if code:
                     raise ValueError(f"exit {code}. Inspect before resume --retry.")
                 validate()
@@ -3316,6 +3445,11 @@ def advance(args, directory, common, task, step, rev, signature, fds, mask, stop
                 if step == "build":
                     if after == rev:
                         raise ValueError("No changes from builder. Inspect before retrying.")
+                    if contract:
+                        gaps = record_report(db, task, contract, data)
+                        del data
+                        for kind, item, reason in gaps:
+                            print(safe_line(f"{tag} · MISSING {kind} {item} {reason}"), flush=True)
                     rev = after
                     step = "check " + next(iter(checks))
                 elif after != rev:
@@ -3427,8 +3561,10 @@ def board_task(args, row):
                                                       row["head"], row["dirty"] != 0)
             if size:
                 row["size"] = size
-            if settings["contract"] and (last := last_account(db, task["id"])):
+            if settings["contract"] and (last := last_account(db, task["id"], settings["contract"])):
                 row["account"] = last
+            if settings["contract"] and (last := last_report(db, task["id"], settings["contract"])):
+                row["report"] = last
 
 
 def board_rows(args, target=None):
@@ -3463,6 +3599,8 @@ def board_rows(args, target=None):
             issue = ""
         if not issue and row.get("account", {}).get("outcome", "ok") != "ok":
             issue = "account"
+        if not issue and row.get("report") and not row["report"]["ok"]:
+            issue = "report"
         row["attention"] = (reason or issue or ("unconfirmed" if waiting else "setup" if row["blocked"] else None)
                             or ("size" if row.get("size", {}).get("over") else None))
         rows.append(row)
@@ -3638,6 +3776,8 @@ def board_ui(screen, args):
             text.append(size_text(r["size"], r["base"]))
         if r.get("account"):
             text.append(account_text(r["account"]))
+        if r.get("report"):
+            text.append(report_text(r["report"]))
         text += ["", "LOCAL CHECKS"]
         text += [f"{k}   {v}" for k,v in r["results"].items()] or ["No results recorded"]
         if not r["goal"]:
@@ -3947,7 +4087,7 @@ g/G              First or last
 Enter            Visit this tmux workspace
 Space            Reload all projects
                  The summary shows changed lines since task start and any size limit,
-                 and the latest account check
+                 and the latest report and account checks
 Esc              Clear filters and return to summary
 
 INSPECT
@@ -3967,6 +4107,7 @@ r                Request read-only review
 o                Review project setup and save once for all worktrees
                  (in setup: y save, m manual, c add the delivery contract)
 x                Confirm a local build, checks and fresh review, or resume
+                 If held for a report, run dev factory report --check FILE first
 h                Record a handoff
 v                Run a configured check
 q                Quit"""
@@ -4131,6 +4272,8 @@ def main():
     if action == "check" or (starting and args.mode != "review"):
         require_workspace()
     directory = state_directory(common)
+    if action == "account":
+        return account_check(directory, args, str(root), settings["contract"])
     read_only = action in ("status", "timeline", "history", "retro", "lessons", "brief") or (
         action == "practice" and not args.grade) or (
         action == "queue" and not args.goals and not args.stdin and args.drop is None)
@@ -4176,8 +4319,6 @@ def main():
                               (workspace, branch, args.task)).fetchone()
         if action == "report":
             return report_check(db, args, task, settings["contract"])
-        if action == "account":
-            return account_check(db, args, task, settings["contract"])
         if not task:
             if action == "status":
                 print('{"task": null}' if args.json else "No active task.")
@@ -4214,8 +4355,8 @@ def main():
             report["execution"] = execution_status(db, task, settings)
             report["size"] = safe_size(task["workspace"], task["base"], settings["contract"],
                                        report["head"], report["dirty"])
-            report["report"] = last_report(db, task["id"])
-            report["account"] = last_account(db, task["id"])
+            report["report"] = last_report(db, task["id"], settings["contract"])
+            report["account"] = last_account(db, task["id"], settings["contract"])
             if args.json:
                 print(json.dumps(report))
             else:
@@ -4230,7 +4371,7 @@ def main():
                 if report["size"]:
                     print(size_text(report["size"], task["base"]))
                 if last := report["report"]:
-                    print("Report OK" if last["ok"] else f"Report incomplete · {last['missing']} missing",
+                    print(report_text(last),
                           "·", time.strftime("%Y-%m-%d %H:%M", time.localtime(last["recorded"])))
                 if last := report["account"]:
                     print(account_text(last))
@@ -4254,8 +4395,9 @@ def main():
                 raise ValueError("Task or workspace changed after confirmation. No brief sent.")
             return deliver(db, directory, task, report["head"], text, request, original_mask)
         if args.stats:
-            contract = settings["contract"]
-            section = contract_text(contract, task, "review" if args.review else task["mode"]) if contract else ""
+            mode = "review" if args.review else task["mode"]
+            contract = brief_contract(settings, mode)
+            section = contract_text(contract, task, mode) if contract else ""
             print(json.dumps(dict(bytes=len(text.encode())+1, full_bytes=len(complete.encode())+1,
                                   contract_bytes=len(section.encode()),
                                   omitted_checks=0 if text == complete else len(report["checks"])-len({r["name"] for r in report["checks"]}),

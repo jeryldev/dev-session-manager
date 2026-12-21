@@ -394,3 +394,158 @@ assert d["contract_source"]=="standard" and d["contract"]["size_limit"]==600 and
     tmux capture-pane -p -t "$pane" | grep -F 'Profile saved'
     grep -F '"contract": "standard"' "$PROFILE"
 }
+
+@test "contract answer cannot approve a different setup than the one displayed" {
+    printf '{"scripts":{}}\n' >package.json
+    git add package.json && git commit -qm manifest
+    local pane i
+    pane="$(tmux new-session -d -P -F '#{pane_id}' -x 160 -y 30 -c "$REPO" -s setup "zsh '$DEV' factory onboard; echo setup-done; exec sleep 120")"
+    for i in $(seq 1 100); do
+        tmux capture-pane -p -t "$pane" | grep -Fq 'Save this profile?' && break
+        sleep .1
+    done
+    tmux capture-pane -p -t "$pane" | grep -F 'Automation off'
+    printf '{"scripts":{"test":"node test.js"}}\n' >package.json
+    tmux send-keys -t "$pane" c Enter
+    for i in $(seq 1 100); do
+        tmux capture-pane -p -t "$pane" | grep -Fq setup-done && break
+        sleep .1
+    done
+    tmux capture-pane -p -t "$pane" | grep -F 'Setup changed'
+    [ ! -e "$PROFILE" ]
+}
+
+@test "contract respects learner and controller ownership in briefs and stats" {
+    use_profile '{"contract":"standard","linked_only":false}'
+    for mode in coach teach; do
+        factory begin learn --mode "$mode" --new
+        [ "$status" -eq 0 ]
+        factory brief
+        [[ "$output" == *"Mode  $mode"* && "$output" != *"Commit by path"* && "$output" != *"FINAL MESSAGE"* ]]
+        [[ "$output" != *"Require an independent review"* ]]
+        factory brief --stats
+        [[ "$output" == *'"contract_bytes": 0'* ]]
+    done
+    factory begin build --new
+    for marker in .claude/learning-mode .agents/skills/rcl-converge/SKILL.md docs/rules/harness_workflow.md bin/agent-grid; do
+        mkdir -p "$(dirname "$marker")"
+        touch "$marker"
+        factory brief
+        [ "$status" -eq 0 ]
+        [[ "$output" != *"independent review"* && "$output" != *"Commit by path"* && "$output" != *"FINAL MESSAGE"* ]]
+        [[ "$output" != *"request review"* ]]
+        factory brief --stats
+        [[ "$output" == *'"contract_bytes": 0'* ]]
+        unlink "$marker"
+    done
+}
+
+@test "contract evidence stays inside the final report and its own sections" {
+    use_profile '{"contract":{"report":["RED"],"bug_classes":["One"]}}'
+    begin_task
+    cat >report.md <<'MD'
+## Lane report
+### Outcome
+- RED: wrong section
+### Proof
+```md
+- RED: example only
+```
+### Bug-class checklist
+1. applies, tested
+### What changed
+x
+### Owner questions
+none
+## Other ticket
+- RED: wrong ticket
+### Open items
+none
+MD
+    factory report --check report.md
+    [ "$status" -eq 6 ]
+    grep -E '^MISSING +proof +RED' <<<"$output"
+    grep -E '^MISSING +heading +Open items' <<<"$output"
+    good_report | sed 's/^### Proof$/### Proofreader/' >report.md
+    factory report --check report.md
+    [ "$status" -eq 6 ]
+}
+
+@test "contract edits invalidate report evidence without overwriting history" {
+    use_profile '{"contract":"standard"}'
+    begin_task
+    good_report >report.md
+    factory report --check report.md
+    [ "$status" -eq 0 ]
+    use_profile '{"contract":{"report":["Demo"]}}'
+    factory status --json
+    python3 -c 'import sys,json; r=json.load(sys.stdin)["report"]; assert r["stale"] and not r["ok"]' <<<"$output"
+    factory status
+    [[ "$output" == *"Report stale"* && "$output" != *"Report OK"* ]]
+    use_profile '{"contract":"standard"}'
+    factory status
+    [[ "$output" == *"Report OK"* ]]
+}
+
+report_adapters() {
+    cat >"$BATS_TEST_TMPDIR/stub-bin/builder" <<'SH'
+#!/bin/sh
+cat >"$HOME/build"
+echo build >> "$HOME/calls"
+echo changed >result
+cat "$HOME/answer"
+SH
+    cat >"$BATS_TEST_TMPDIR/stub-bin/reviewer" <<'SH'
+#!/bin/sh
+cat >"$HOME/review"
+echo review >> "$HOME/calls"
+echo APPROVE
+SH
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/builder" "$BATS_TEST_TMPDIR/stub-bin/reviewer"
+    use_profile '{"contract":"standard","checks":{"t":["sh","-c","echo check >> \"$HOME/calls\""]},"automation":{"jobs":1,"build":["builder"],"review":["reviewer"]}}'
+    begin_task
+}
+
+@test "contract automation validates builder stdout and keeps evidence out of fresh review" {
+    report_adapters
+    good_report >"$HOME/answer"
+    factory run
+    [ "$status" -eq 0 ]
+    factory status --json
+    python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["report"]["ok"] and d["execution"]["state"]=="approved"' <<<"$output"
+    grep -q 'Bug-class checklist' "$HOME/review"
+    run grep -E 'FINAL MESSAGE|remainder was dropped|answer each' "$HOME/review"
+    [ "$status" -eq 1 ]
+    run grep -a 'remainder was dropped' "$(find "$XDG_STATE_HOME" -name tasks.sqlite3)"
+    [ "$status" -eq 1 ]
+    [ "$(cat "$HOME/calls")" = $'build\ncheck\nreview' ]
+}
+
+@test "contract automation holds incomplete evidence and resumes without a second build" {
+    report_adapters
+    echo '## Lane report' >"$HOME/answer"
+    factory run
+    [ "$status" -eq 6 ]
+    [ ! -f "$HOME/review" ]
+    factory status --json
+    python3 -c 'import sys,json; d=json.load(sys.stdin); assert not d["report"]["ok"] and d["execution"]["state"]=="ready"' <<<"$output"
+    factory resume
+    [ "$status" -eq 6 ]
+    good_report >"$HOME/fixed"
+    factory report --check "$HOME/fixed"
+    [ "$status" -eq 0 ]
+    factory resume
+    [ "$status" -eq 0 ]
+    [ "$(cat "$HOME/calls")" = $'build\ncheck\nreview' ]
+}
+
+@test "contract automation refuses oversized output even with a valid report prefix" {
+    report_adapters
+    good_report >"$HOME/answer"
+    python3 -c 'print("x"*5000000)' >>"$HOME/answer"
+    factory run
+    [ "$status" -eq 6 ]
+    [ ! -f "$HOME/review" ]
+    factory status
+    [[ "$output" == *"Report incomplete"* ]]
+}

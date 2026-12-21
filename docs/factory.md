@@ -43,9 +43,13 @@ starting commit and the size limit, and flags a lane over it.
 
 Attention includes agent questions, unreadable screens, high context use, missing
 workspaces, Git errors, upstream lag, failed, stale or incomplete checks, missing
-configured results, setup issues and, with a contract, a failed or mismatched account check and a lane over its size limit. `dev board --attention --once` prints a snapshot, with changed and allowed lines on any lane over its size limit.
+configured results and setup issues. With a contract, the board also flags
+account problems, stale or incomplete reports and lanes over their size limit.
+`dev board --attention --once` prints a snapshot with changed and allowed lines
+on any lane over its size limit.
 `dev board --json` emits an array of workspace summaries, including task goals,
-acceptance criteria and, for a task under a contract, its `size` and latest `account` check. It omits handoff notes, check arguments and screen contents.
+acceptance criteria and, for a task under a contract, its `size` and latest
+`account` and `report` checks when available. It omits handoff notes, check arguments and screen contents.
 
 The quick path uses the selected tool. Sending a saved task with `s` or `r`
 offers the configured tool plus Claude, Codex, Kimi and agy for a new agent.
@@ -146,7 +150,8 @@ configured state if a profile already exists. After review, use
 `dev factory onboard --approve ID` in the same checkout. Include `--manual`
 on both commands for a manual plan, and `--contract` on both to add the
 standard delivery contract. In the terminal prompt, answer `c` instead of `y`
-to save the profile with the contract. The plain answer never adds it. A changed branch, proposal, detected tools
+to save the displayed profile with the contract. Both answers revalidate the
+original preview. A changed branch, proposal, detected tools
 or inspected manifest can invalidate the ID. Preview again if that happens.
 Piping `yes` cannot authorize setup.
 
@@ -185,8 +190,10 @@ dev factory timeline
 
 The builder receives a compact brief. On a successful exit with changes,
 DSM runs the configured checks in profile order, stopping at the first failure.
-After all pass it starts a fresh reviewer with just the goal, distinct acceptance
-criterion, baseline commit, check names and review instructions. The reviewer
+After all pass, a [delivery contract](#delivery-contract) also requires a complete
+report before review. The fresh reviewer receives the goal, distinct acceptance
+criterion, baseline commit, check names, review instructions and any configured
+bug-class checklist. The reviewer
 reads the actual checkout, including new files. Builder output, handoffs and
 previous verdicts stay out of that prompt.
 
@@ -258,7 +265,9 @@ CI, PR readiness or permission to release.
 
 Either role can instead be a nonempty argument array for a trusted executable.
 DSM starts a new process in the lane with a prompt on stdin. The builder should
-leave local edits and exit zero on success. The reviewer must use fresh context,
+leave local edits and exit zero on success. With a contract, the builder must
+return its lane report on stdout within 4 MiB. Send diagnostic logs to stderr.
+The reviewer must use fresh context,
 operate read-only and return a single line on stdout within 2 KiB, either
 `APPROVE` or `CHANGES: <file, line, failure and reproduction>`. Anything else
 stops the lane. Use stderr for diagnostics. DSM checks for checkout changes
@@ -404,9 +413,11 @@ warnings are pattern matches. Review the actual instructions before changing any
 
 ## Delivery contract
 
-A contract carries one way of delivering work into every brief for this clone:
-the steps, a bug-class checklist, an advisory size limit and the exact shape of
-the final report. It is off until you opt in. A profile without `contract`
+A contract defines delivery steps, a bug-class checklist, an advisory size
+limit and the shape of the final report. It is off until you opt in.
+Coach, teach, learning-marker, Agent Grid, Harness and RCL workflows retain
+their existing instructions without an extra contract in the brief. Manual
+report and account checks remain available. A profile without `contract`
 behaves as before. Add the built-in standard to the profile:
 
 ```json
@@ -428,7 +439,7 @@ Or start from the standard and override any of its keys. The
 Unknown keys and wrong types are refused with the key named. `doctor` shows the
 effective contract and whether it is the standard or a custom one.
 
-With a contract, a build brief lists the delivery steps in order: plan before
+With a contract, a standalone interactive build brief lists the delivery steps in order: plan before
 code, naming and quoting each guidance file; the failing test first with its
 RED reason; the implementation; one mutation per protected behaviour; a check
 of the real artifact; the project checks; an independent review; commits by
@@ -437,8 +448,9 @@ path with no attribution trailers; the account check as its own step, which name
 with a reproducible manual QA section or none; reading the ticket or issue back
 before the closing keyword, before merge and after; and the hand-back budget.
 Then come the checklist, the size limit and the final message template.
-A review brief gets the checklist only. An automated build brief gets the
-checklist and the template only. `brief --stats` reports `contract_bytes`.
+A review brief gets the checklist only. Automated builders get the checklist
+and template, with instructions to mark pending scheduler-owned steps as
+`n/a` with a reason. `brief --stats` reports `contract_bytes`.
 
 DSM writes no commit, PR or issue text and never posts. The brief tells the
 agent never to name the notes folder in that text.
@@ -450,10 +462,11 @@ dev factory report --check lane-report.md
 dev factory report --check lane-report.md --json
 ```
 
-The last `## Lane report` heading starts the report. Without one the whole
-file is checked. Every heading must be present: Outcome, Proof, Bug-class
+The last `## Lane report` heading starts the report. A new heading of equal
+or higher rank ends it. Without a report heading DSM checks the whole file.
+Fenced examples are ignored. Every heading must be present: Outcome, Proof, Bug-class
 checklist, What changed, Owner questions and Open items. Every proof label
-needs a one-line value such as `- RED: the total test failed with 100 != 101`.
+needs a one-line value directly under Proof, such as `- RED: the total test failed with 100 != 101`.
 `n/a: <reason>` is allowed. A bare `n/a`, an empty value or an unfilled
 `<placeholder>` is a gap. Every bug class needs a numbered line that says
 `applies`, `does not apply` or `not applicable` and gives a reason. A bare `n/a` does not count. A complete report prints `REPORT OK` and exits 0.
@@ -461,7 +474,23 @@ Otherwise each gap prints one `MISSING` line and the command exits 6.
 
 When the branch has a task, each result is recorded with the task: the report's
 digest, the outcome and the names of the gaps. The report text is not stored.
-`dev factory status` shows the latest result.
+`dev factory status` shows the latest result. Changing the effective contract
+marks an earlier report stale. The check validates the report's structure.
+It cannot verify that a claimed test ran or authorize a release.
+
+On a supervised run DSM validates successful builder output with the same
+checker. Missing, incomplete or oversized output holds the lane before the
+reviewer is called and returns 6. An oversized response has no digest.
+Planned stops at build or checks still work. To correct a report, keep the
+file outside the worktree so the checkout stays unchanged, then run
+
+```sh
+dev factory report --check /path/to/corrected-report.md
+dev factory resume
+```
+
+The completed build and passing checks are reused. The reviewer receives
+neither the builder's report nor prior verdicts.
 
 ### Check the GitHub account
 
@@ -475,8 +504,7 @@ Set `"account"` in the contract to the GitHub login that should make every
 environment it was given and an 8-second limit, and compares the login without
 regard to case. It sets, reads and prints no token, and it never repeats gh's
 own error output. Run it as its own step right before each write and stop on
-a non-zero exit. Chaining it to the write reports a wrong account only after
-the post has gone out.
+a non-zero exit.
 
 | Exit | Output | Meaning |
 |---|---|---|
@@ -489,7 +517,10 @@ actual login, the outcome and the time. `dev factory status` shows the latest,
 and the board marks a failed or mismatched check for attention until a later
 check passes. `--json` prints `ok`, `outcome`, `expected`, `actual` and
 `recorded`, and `dev factory status --json` carries the latest result as
-`account`.
+`account`. A changed expected login marks the old result stale. Run the
+check again before writing. If the local store is unavailable or a commit
+fails, the command preserves the identity result and exit code, prints a
+warning on stderr and returns `recorded: false` in JSON.
 
 ### Size signal
 

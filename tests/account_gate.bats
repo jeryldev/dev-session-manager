@@ -219,3 +219,50 @@ assert d=={"ok":True,"outcome":"ok","expected":"octo-dev","actual":"octo-dev","r
     chmod 644 "$store"
     [ "$status" -eq 7 ]
 }
+
+@test "contract login change invalidates the status and board account result" {
+    export SHELL=/bin/sh TERM=xterm-256color
+    use_profile '{"contract":{"account":"octo-dev"}}'
+    git worktree add -q -b feat "$CODE/lane"
+    run_grid "$REPO"
+    cd "$CODE/lane"
+    begin_task
+    stub_gh 'echo Octo-Dev'
+    factory account
+    [ "$status" -eq 0 ]
+    use_profile '{"contract":{"account":"another-login"}}'
+    factory status
+    [[ "$output" == *"Account stale"* && "$output" != *"Account OK"* ]]
+    factory board --json
+    python3 -c 'import sys,json; r=next(x for x in json.load(sys.stdin) if x["branch"]=="feat"); assert r["account"]["outcome"]=="stale" and r["attention"]=="account"' <<<"$output"
+    use_profile '{"contract":{"account":"OCTO-dev"}}'
+    factory status
+    [[ "$output" == *"Account OK"* ]]
+    [ "$(wc -l <"$CALLS")" -eq 1 ]
+}
+
+@test "account persistence handles commit contention and read-only upgrade without losing the gh result" {
+    use_profile '{"contract":{"account":"octo-dev"}}'
+    begin_task
+    stub_gh 'echo someone-else'
+    store="$(find "$XDG_STATE_HOME" -name tasks.sqlite3)"
+    python3 - "$store" "$DEV" <<'PY'
+import json, sqlite3, subprocess, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("BEGIN")
+db.execute("SELECT * FROM accounts").fetchall()
+p = subprocess.run(["zsh",sys.argv[2],"factory","account","--json"], capture_output=True, text=True)
+db.rollback()
+assert p.returncode == 7 and not json.loads(p.stdout)["recorded"], p
+assert not db.execute("SELECT * FROM accounts").fetchall()
+db.execute("DROP TABLE accounts")
+db.execute("DROP TABLE reports")
+db.commit()
+PY
+    chmod 444 "$store"
+    factory account
+    chmod 644 "$store"
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"ACCOUNT MISMATCH"* && "$output" == *"Not recorded"* ]]
+    [ "$(wc -l <"$CALLS")" -eq 2 ]
+}

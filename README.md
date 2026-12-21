@@ -165,10 +165,12 @@ their existing workflows.
 ### Carry a delivery practice to every project
 
 Add `"contract": "standard"` to a clone's profile to opt in to a
-[delivery contract](docs/factory.md#delivery-contract). Briefs then carry the
-ordered steps from plan to read-back, an 18-item bug-class checklist and a
-final report template. `dev factory report --check FILE` checks a lane's final
-report and exits 6 with a `MISSING` line per gap. `dev factory status` and the
+[delivery contract](docs/factory.md#delivery-contract). Standalone build briefs
+include the delivery steps, a bug-class checklist and a final report template.
+Learning and project-managed workflows keep their own instructions.
+Automated builds validate the report before starting a fresh review. If the
+report is incomplete, run `dev factory report --check FILE` on the corrected
+report, then `dev factory resume`. `dev factory status` and the
 board then show changed lines since the task started and flag a lane past the
 advisory size limit (600 by default). With `"account"` set in the contract,
 `dev factory account` reads the signed-in GitHub login once and exits 0 only
