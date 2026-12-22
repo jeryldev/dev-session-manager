@@ -118,7 +118,15 @@ Further context goals
 
 **Exit test.** Stack a selected goal, return to the original task, preserve both histories and hold an incomplete stack. Park a completed lane without taking a goal, then reuse the directory. Verify no agent dispatch for manual transitions.
 
-### Follow-up · Coordinate overlapping lanes and shared resources
+### v3.19 · Managed external worktrees
+
+1. Observe the registered external pool and exclude primary checkouts, numbered slots and workers. Require approval of the local controller, profile and worktree identities.
+2. Consume one owner snapshot per decision. Reuse the existing ticket, CI, attested gate, QA and retro checks. Pass the selected operation and exact head to the [managed bridge](../factory.md#automatic-agent-grid-handoffs).
+3. Reconcile actual Git state before reporting completion. Retain unconfirmed requests for owner inspection.
+
+**Exit test.** Reuse external lane 4 without touching slot 4. Park and resume from the verified base, refuse duplicate closeout, block changed evidence and recover from an interrupted preparation without a second call.
+
+### v3.20 · Coordinate overlapping lanes and shared resources
 
 1. Record declared path ownership, ports, database reservations and exclusive tools where the project exposes them. Compare predicted overlap at assignment and observed overlap after edits. Unknown dependencies remain visible. Require a decision for shared schemas and incompatible resource reservations.
 2. Keep the current slot cap and per-worktree locks. Query an external controller instead of claiming its resources locally. Reconcile a surviving worker before freeing a slot. Check provisioning outcomes and required files even when a custom hook exits zero.
@@ -128,7 +136,7 @@ Further context goals
 
 **Exit test.** Run a three-lane barrier fixture with two slots, a failed provisioner, two writers on the same file, a killed coordinator and a surviving child. Verify one claim per goal, no double start and no auto-cleanup of modified work.
 
-### v3.19 · Evaluate the improvements
+### v3.21 · Evaluate the improvements
 
 1. Add a weekly view on demand, grouped by confirmed cause and intervention. Respect a project's required review cadence, owner and timezone. Reuse existing summaries and surface gaps in coverage. Include examples that contradict the current recommendation. Surface successful recoveries and reusable practices alongside defects.
 2. Compare similar tasks before and after a change. Show counts, denominators, missing observations and changes in environment. Require an owner decision to keep, revise, narrow or retire each trial.

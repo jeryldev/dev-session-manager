@@ -475,10 +475,14 @@ not infer a controller command from repository files.
 If the controller supports a request interface, configure an explicitly
 trusted executable in the **local profile**, for example
 `"reuse_adapter": ["/absolute/path/to/controller-bridge"]`. This also
-disables DSM's local queue and scheduler for that profile. There is no
-bundled bridge. Without one, managed handoffs remain advisory.
+disables DSM's local queue and scheduler for that profile. Without a
+bridge, managed handoffs remain advisory. For Agent Grid automation see
+[automatic handoffs](#automatic-agent-grid-handoffs) below.
 
-Only explicit reset, stack, resume or park requests invoke the bridge.
+#### Manual requests with a version 1 bridge
+
+Only explicit reset, stack, resume or park requests invoke a version 1 bridge.
+Approving managed automation blocks the manual request path in this clone.
 For stack and resume use the controller's target identifier. A preview
 does not contact the owner. DSM sends one JSON object over stdin from
 the primary checkout, with `version` (1), `operation`, `target` (null for
@@ -497,6 +501,162 @@ the owner first. Only after reconciling the outcome, use
 `dev factory reuse --resolve-request ID` to clear that hold. This command
 does not resend anything. No local task, Git switch or preparation hook
 is part of the controller request.
+
+### Automatic Agent Grid handoffs
+
+`dev factory managed` previews **registered external worktrees**. It ignores
+the primary checkout, unregistered worktrees, numbered slots and managed
+workers. Press **prefix + F**, then **u** to inspect the selected lane. Run
+the following from the primary checkout to see the whole pool.
+
+```sh
+dev factory lanes
+dev factory managed
+dev factory managed --json
+```
+
+The preview is local. It never approves a lane, contacts GitHub, calls a
+controller or launches a model. Look for an exact PR match, the proposed
+operation and any holds. A preview cannot establish live CI or exclusive
+access. The owner decides when a lane is idle and assigns the next ticket.
+
+#### One-time setup for Allocator One
+
+The [external worktree bridge](../contrib/allocator-one-handoff.py) is an
+optional controller extension. Homebrew packages it without activating it.
+Print its absolute path for the local profile with this command.
+
+```sh
+echo "$(brew --prefix jeryldev/tap/dev-session-manager)/libexec/dsm-allocator-one"
+```
+
+The single-file installer provides only `dev`. For that installation, review
+the bridge and copy it outside all worktrees from the DSM source checkout.
+
+```sh
+mkdir -p "$HOME/.local/libexec"
+install -m 700 contrib/allocator-one-handoff.py "$HOME/.local/libexec/dsm-allocator-one"
+```
+
+In the Allocator One primary checkout, use `dev factory profile` to locate
+the local profile. If absent, use `dev factory onboard --preview` and review
+the one-time setup first. Keep all existing profile keys. Set `reuse_adapter`
+to an argument list with absolute paths. The example below delegates
+preparation to an executable supplied by the workspace owner.
+
+```json
+{
+  "reuse_adapter": ["/absolute/path/to/dsm-allocator-one", "--prepare", "/absolute/path/to/approved-lane-preparation"]
+}
+```
+
+The preparation hook runs only for a reset, in the clean detached lane.
+It receives the version 2 request below plus `database` over stdin. Check
+the exact isolated database and implement idempotency by request ID. Return
+exit 0 and `{"state":"prepared","request_id":"<same ID>","database":"<same database>"}`
+on stdout within 480 seconds. Never call worktree provision, removal or
+slot recycling as a preparation hook. The registry lock is already held.
+
+**Optional database reset.** In place of `--prepare` and its path, use the
+single flag `--seed-dev` only when the owner explicitly authorizes erasing
+the external lane's disposable local dev database on each independent
+reset. This runs the checked-out project's code via `bin/agent-grid heavy`
+and the existing `mix ecto.reset` alias. The guard checks the commit,
+deadline, detached branch, clean checkout, Mix app, dev environment,
+single repo, local host, port 5432 and exact `allocator_one_wt_<index>_dev`
+identity. It checks for live connections before reset. Keep other clients
+and jobs out of that lane for the whole transition. This check cannot
+prevent an unrelated process connecting later. Back up anything valuable.
+Neither switch is needed for park, stack or resume. Without a preparation
+policy an independent reset cannot complete.
+
+```sh
+dev factory managed                       # inspect holds and copy the approval token
+dev factory managed --approve TOKEN       # future receipts only
+dev factory managed --watch --json        # foreground, Ctrl-C to stop
+```
+
+The approval covers this clone, local profile, adapter and absolute hook
+files, external registrations and worktree identities. Changes require
+another review. Allocator One requires the Agent Grid, Harness and RCL
+markers, `main` as base and at most three external lanes. DSM never makes
+a fourth lane. Leave additional work with the existing owner. The watcher
+can be restarted. It checks the local SQLite store for owner updates and
+reconciles the latest eligible receipts on startup. It does not run on
+login. Use `dev factory managed --once` for one pass after clearing a local
+hold. `dev factory managed --disable` revokes approval, preserving history,
+files and outstanding requests. Let any in-flight handoff finish first.
+
+#### Connect the existing owner
+
+Have the controller emit its existing [PR snapshot](#import-an-owner-snapshot)
+with `source` set to `agent-grid`, controller-owned review and this additional
+field. The [example](../examples/factory/managed-snapshot.json) is illustrative.
+Use the actual ticket, checks, RCL attestation, QA and retro receipts. Never
+infer authorization from a log line or a local review. The controller must
+own the lane exclusively through completion, report all dependents and
+serialize other users of the lane. DSM cannot authenticate an exporter
+running under the same OS account.
+
+```json
+{
+  "handoff": {
+    "lane": "external:4",
+    "idle": true,
+    "dependents": [],
+    "target": "IO-456/export",
+    "parent": null
+  }
+}
+```
+
+After the controller finishes its existing checks, its closeout hook refreshes
+the PR and imports the snapshot from an owner-controlled regular file outside
+all checkouts. Use mode 600. Do not pass transcripts, prompts or credentials.
+
+```sh
+dev factory follow 42 --refresh
+dev factory follow 42 --import "$OWNER_SNAPSHOT"
+```
+
+Only fresh snapshots imported **after approval** qualify. A new import must
+advance the observation timestamp. Approval does not install that export
+hook in another project. If the controller has no exporter, use observation
+mode until the hook exists.
+
+| Verified owner state | Result |
+|---|---|
+| Merged to the approved base, closed and read back, CI and gate passed, QA and retro resolved, independent target | Verify the merge in the freshly fetched base, detach, prepare the lane and create the named topic. |
+| Same closeout, null target | Park detached without database preparation. A later snapshot for the same PR can release it once. |
+| Open PR, target equals the existing branch, null parent | Confirm resume in place. The controller owns the existing session. |
+| Open PR with green CI, explicit parent equal to this PR number and distinct target | Stack on the exact parent head. No reset or rebase. |
+| Unknown ownership, busy or dirty worktree, outstanding dependents, stale proof, conflicting branch or different issue | Hold. Inspect the owner and `dev factory managed`. |
+
+A GitHub read rechecks eligibility just before a transition. The bridge
+uses the existing Agent Grid registry lock. Old branches, port assignments,
+test databases and caches stay in place. The controller can consume a
+`completed` result and its request ID to launch **one** fresh session for a
+new assignment. DSM never starts a second Harness task, RCL review, retro
+or model session. Resume preserves the existing conversation.
+
+#### Controller protocol and recovery
+
+Version 2 sends a bounded JSON object over stdin containing `version`,
+`repository`, `lane`, `kind`, `workspace`, `branch`, `head`, `operation`,
+`target`, `pr`, `merge`, `base`, `start` (verified destination commit),
+`expires` (Unix seconds) and `request_id`. The owner must independently
+enforce identity, locks and idempotency. Return exit 0 within 600 seconds
+and `{"state":"completed","request_id":"<same ID>","head":"<start>","branch":"<target>"}`
+on stdout. For park, return JSON null for the branch. DSM checks the actual
+branch, commit and clean status before recording success.
+
+An interrupted checkout, timeout or ambiguous acknowledgement leaves a
+durable hold, including after restart. Inspect `dev factory lanes`, Git,
+the controller and database state. A preparation failure can leave a
+detached worktree. Reconcile partial work with its owner before using
+`dev factory reuse --resolve-request ID` in that lane. This releases a
+hold only. Do not automatically retry a database reset. The owner must
+confirm any restoration and publish updated evidence if needed.
 
 ## Follow a pull request
 
@@ -544,6 +704,7 @@ Never include credentials, comment bodies, raw reviews or pane contents.
 | `ci` | Each required Actions run names its ID, attempt and required checks. Results are `success`, `failure`, `pending`, `cancelled` or `skipped`. Only success counts. |
 | `review` | Existing review state (`pending`, `changes`, `failed`, `approved`), gate (`pending`, `failed`, `passed`), receipt reference, round and limit. |
 | `qa` | After merge, use `pending`, `posted` with receipt and environment, or `not-applicable` with a reason reference. |
+| `handoff` | Optional [Agent Grid external handoff](#connect-the-existing-owner). May trigger an approved watcher. |
 | `retro` | After merge, use `due` or supply a receipt for `reviewed`, `no-change` or `dismissed`. |
 
 Send the full current snapshot each time. Optional sections left out are unknown.

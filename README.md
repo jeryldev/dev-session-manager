@@ -176,6 +176,16 @@ post-merge snapshot. Managed projects keep their existing controller and queue.
 Compact builder briefs carry at most two applicable optional lessons. Reviewers
 receive the task and evidence without the builder's handoff notes.
 
+### Managed worktrees
+
+Run `dev factory managed` in an Agent Grid clone to inspect the external
+pool without contacting services or launching agents. The optional
+[controller integration](docs/factory.md#automatic-agent-grid-handoffs)
+uses the existing PR snapshot, Harness read-back, attested review and retro.
+After one-time approval, `dev factory managed --watch` responds to new owner
+receipts. The controller retains its own assignments and sessions. Numbered
+slots and leased workers are excluded. Upgrading alone enables no automation.
+
 ### Run a local build through review
 
 Press **prefix + F**, select a workspace and press `o` for [one-time setup](docs/factory.md#one-time-project-setup).

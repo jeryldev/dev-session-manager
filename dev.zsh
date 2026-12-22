@@ -8,7 +8,7 @@
 # Repository: https://github.com/jeryldev/dev-session-manager
 
 # Version
-DEV_VERSION="3.18.0"
+DEV_VERSION="3.19.0"
 
 # This file, sourced or executed: key bindings run it again from tmux. Made
 # absolute but not resolved: Homebrew's bin/dev is a symlink into a versioned
@@ -1875,6 +1875,13 @@ def parser():
     form.add_argument("--once", action="store_true")
     command("lanes", "inspect all local worktrees and reuse holds without assigning work").add_argument(
         "--json", action="store_true")
+    pool = command("managed", "observe Agent Grid external handoffs or process new owner receipts")
+    pool.add_argument("--json", action="store_true", help="emit one compact report per change")
+    mode = pool.add_mutually_exclusive_group()
+    mode.add_argument("--approve", metavar="TOKEN", help="approve the reviewed pool and adapter for future handoffs")
+    mode.add_argument("--disable", action="store_true", help="revoke managed approval without touching worktrees")
+    mode.add_argument("--watch", action="store_true", help="process receipts as the local evidence store changes")
+    mode.add_argument("--once", action="store_true", help="process currently eligible handoffs once")
     reuse = command("reuse", "preview or supervise a clean linked worktree handoff")
     reuse.description = ("Default is a local preview. Run inside the dedicated linked lane. "
                          "Reset, stack, resume and park switch safely without starting agents. "
@@ -2459,6 +2466,10 @@ def database(directory, read_only=False):
         CREATE INDEX IF NOT EXISTS history_by_pull ON pull_history(repo,pr);
         CREATE TABLE IF NOT EXISTS turnovers(
             repo TEXT, pr INTEGER, previous INTEGER, task INTEGER, landed TEXT, PRIMARY KEY(repo,pr));
+        CREATE TABLE IF NOT EXISTS managed_approval(
+            token TEXT PRIMARY KEY, since INTEGER NOT NULL, protected TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS managed_parked(
+            workspace TEXT PRIMARY KEY, lane TEXT NOT NULL, head TEXT NOT NULL, pr INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS adapter_requests(
             request TEXT PRIMARY KEY, workspace TEXT NOT NULL, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS lane_links(
@@ -2645,7 +2656,7 @@ def read_receipt(path, item):
                       and not obj.keys() - set((required + " " + optional).split()))
 
     fields(r, "version repository pr head base base_sha observed_at source policy",
-           "ticket ci review merge qa retro review_owner")
+           "ticket ci review merge qa retro review_owner handoff")
     require_field(positive(r["version"]) and r["version"] == 1 and positive(r["pr"])
                   and all(r.get(k) == item[k] for k in ("repository", "pr", "head", "base", "base_sha", "merge"))
                   and label(r["source"]) and label(r["policy"]) and positive(r["observed_at"])
@@ -2655,6 +2666,22 @@ def read_receipt(path, item):
         landed = datetime.fromisoformat(item["merged_at"].replace("Z", "+00:00"))
         require_field(r["observed_at"] >= int(landed.timestamp()))
     require_field(r.get("review_owner", "controller") in ("local", "controller"))
+    if "handoff" in r:
+        # An automation event is an owner export, never an instruction from a checkout.
+        info = path.stat()
+        roots = (Path(s[9:]) for s in git("worktree", "list", "--porcelain", "-z").split("\0")
+                 if s.startswith("worktree "))
+        require_field(info.st_uid == os.getuid() and not info.st_mode & 0o022
+                      and not any(path.resolve().is_relative_to(root) for root in roots))
+        handoff = r["handoff"]
+        fields(handoff, "lane idle dependents target parent")
+        target, parent = handoff["target"], handoff["parent"]
+        require_field(isinstance(handoff["lane"], str) and re.fullmatch(r"external:[1-9][0-9]*", handoff["lane"])
+                      and type(handoff["idle"]) is bool and isinstance(handoff["dependents"], list)
+                      and all(positive(n) for n in handoff["dependents"])
+                      and (parent is None or positive(parent))
+                      and (target is None or (label(target) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", target)
+                          and ".." not in target and "//" not in target and not target.endswith(("/", ".", ".lock")))))
     if "ticket" in r:
         ticket = r["ticket"]
         fields(ticket, "id state revision comment readback questions scope", "seen")
@@ -3856,7 +3883,16 @@ def lane_inventory(root, common):
 def show_lanes(args, root, common):
     rows = lane_inventory(root, common)
     with closing(database(state_directory(common), read_only=True)) as db:
+        managed_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for row in rows:
+            if row["kind"] == "external" and "managed_parked" in managed_tables:
+                if db.execute("SELECT 1 FROM adapter_requests WHERE workspace=? AND state='unconfirmed'",
+                              (row["path"],)).fetchone():
+                    row["reuse"] = "unconfirmed"
+                elif db.execute("SELECT 1 FROM managed_parked WHERE workspace=? AND lane=? AND head=?",
+                                (row["path"], row["id"], row["head"])).fetchone():
+                    row["reuse"] = "changed" if row["branch"] else "parked"
+                continue
             claim = reuse_claim(db, row["path"])
             if not claim:
                 continue
@@ -4214,6 +4250,9 @@ def verify_pull(repo, item, stacking):
     if any(live[key] != item[key] for key in ("state", "branch", "head", "base", "merge", "merged_at", "local_branch")):
         raise ValueError("PR changed. Refresh before reusing the lane.")
     if stacking:
+        if item["evidence"] and item["evidence"].get("handoff") and item["evidence"]["handoff"]["parent"]:
+            if ci_result(live, item["evidence"]) != "passed":
+                raise ValueError("Parent CI changed. Keep the current task until verification.")
         return
     if ci_result(live, item["evidence"]) != "passed":
         raise ValueError("Live CI does not match the approved checks.")
@@ -4356,6 +4395,322 @@ def assign_goal(db, goal, task, reuse=None, common=None):
         raise ValueError("Queue changed. Preview again.")
 
 
+# Managed handoffs consume the existing owner's PR snapshots. There is no
+# second queue, task, retro or local model dispatch.
+ALLOCATOR = "allocator-one/allocator-one"
+
+
+def managed_pool(common):
+    primary = common.parent
+    if common.name != ".git":
+        raise ValueError("Managed reuse requires a primary checkout.")
+    settings, _, _ = project(argparse.Namespace(action="managed"), primary, common, False)
+    if settings["owner"] != "agent-grid":
+        raise ValueError("Managed reuse requires Agent Grid. Use factory reuse for a standalone worktree.")
+    repo = github_origin(primary)
+    if not repo:
+        raise ValueError("Cannot identify the controller's GitHub repository.")
+    rows = [r for r in lane_inventory(primary, common) if r["kind"] == "external" or "ambiguous registry" in r["holds"]]
+    adapter = settings["reuse_adapter"]
+    identity = [repo, str(common), adapter]
+    holds = []
+    if settings["learning_marker"] or settings["mode"] != "build":
+        holds.append("learning or non-build mode")
+    if not rows or (repo == ALLOCATOR and len(rows) > 3):
+        holds.append("check external lane capacity")
+    if repo == ALLOCATOR:
+        if settings["reuse_base"] != "main":
+            holds.append("Allocator One requires main")
+        if not settings["harness"] or not settings["rcl"]:
+            holds.append("Check Harness and RCL ownership")
+    if not adapter:
+        holds.append("configure a trusted reuse_adapter")
+    else:
+        # Bind the actual executable and any absolute hook files to approval.
+        for arg in adapter:
+            if not Path(arg).is_absolute():
+                continue
+            path = Path(arg).resolve()
+            if (not path.is_file() or path.is_relative_to(primary)
+                    or any((parent / ".git").exists() for parent in path.parents)
+                    or any(r["path"] and path.is_relative_to(Path(r["path"])) for r in rows)
+                    or (arg == adapter[0] and not os.access(path, os.X_OK))):
+                holds.append("check trusted adapter paths outside worktrees")
+                break
+            identity.append([str(path), hashlib.sha256(path.read_bytes()).hexdigest()])
+    grid = primary / ".agent-grid"
+    for row in sorted(rows, key=lambda r: r["id"]):
+        if row["kind"] != "external" or not row["head"] or "unavailable" in row["holds"]:
+            holds.append("invalid, ambiguous or stale external registry")
+            continue
+        lane = Path(row["path"])
+        index = row["id"].split(":")[1]
+        record = grid / "external-worktrees" / (index + ".env")
+        if (lane.resolve() != lane or record.is_symlink() or not record.is_file()
+                or record.stat().st_size > 16384):
+            raise ValueError("Check external worktree registration.")
+        data = record.read_bytes()
+        if repo == ALLOCATOR:
+            names = [line[9:] for line in data.splitlines() if line.startswith(b"database=")]
+            if names != [f"allocator_one_wt_{index}_dev".encode()]:
+                holds.append("lane database identity mismatch")
+        origin, fingerprint = reuse_identity(lane, common)
+        if origin != repo:
+            holds.append("lane origin differs from controller")
+        identity.append([row["id"], str(lane), fingerprint, hashlib.sha256(data).hexdigest()])
+    token = digest(json.dumps(identity, sort_keys=True))[:24] if not holds else None
+    return settings, repo, rows, token, holds
+
+
+def managed_approval(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='managed_approval'").fetchone():
+        return db.execute("SELECT * FROM managed_approval").fetchone()
+
+
+def managed_decision(db, common, settings, repo, row, approval):
+    if not row["head"] or row["kind"] != "external" or not row["path"]:
+        raise ValueError("Invalid external worktree.")
+    root = Path(row["path"])
+    if (common.parent / ".agent-grid/external-worktrees.lock").exists():
+        raise ValueError("Agent Grid registry locked.")
+    if capabilities(root, common)["learning_marker"]:
+        raise ValueError("Learning mode.")
+    if any(not (root / name).is_file() for name in settings["requires"]):
+        raise ValueError("Check required lane files before handoff.")
+    if reuse_claim(db, root):
+        raise ValueError("Inspect existing standalone approval.")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='adapter_requests'").fetchone():
+        held = db.execute("SELECT request FROM adapter_requests WHERE workspace=? AND state='unconfirmed'",
+                          (str(root),)).fetchone()
+        if held:
+            raise ValueError("Unconfirmed controller request " + held["request"])
+    parked = None
+    if not row["branch"] and db.execute("SELECT 1 FROM sqlite_master WHERE name='managed_parked'").fetchone():
+        parked = db.execute("SELECT * FROM managed_parked WHERE workspace=?", (str(root),)).fetchone()
+        if parked and (parked["head"] != row["head"] or parked["lane"] != row["id"]):
+            raise ValueError("Parked lane identity changed.")
+    if holds := handoff_holds(root, row, parked=bool(parked)):
+        raise ValueError(", ".join(holds))
+    pulls = (tracked(db, repo, parked["pr"]) if parked else tracked(db, repo, branch=row["branch"]))
+    matches = [p for p in pulls if p["local_branch"] and (parked or p["head"] == row["head"])
+               and p["state"] in ("open", "merged")]
+    if len(matches) != 1 or any(p["state"] == "open" and p not in matches for p in pulls):
+        raise ValueError("Need one matching tracked PR at the exact head.")
+    item, = matches
+    evidence = item["evidence"] or {}
+    handoff = evidence.get("handoff")
+    if (not handoff or handoff["lane"] != row["id"] or evidence["source"] != "agent-grid"
+            or evidence.get("review_owner", "controller") != "controller"):
+        raise ValueError("Waiting for Agent Grid handoff.")
+    if item["freshness"] != "current" or not 0 <= int(time.time()) - evidence["observed_at"] <= FOLLOW_TTL:
+        raise ValueError("Stale or offline owner evidence.")
+    if approval and not db.execute("""SELECT 1 FROM pull_history WHERE repo=? AND pr=?
+            AND rowid>? AND receipt=?""", (repo, item["pr"], approval["since"], json.dumps(evidence))).fetchone():
+        raise ValueError("Waiting for a handoff after approval.")
+    if not handoff["idle"] or handoff["dependents"]:
+        raise ValueError("Controller reports active jobs or dependent work.")
+    target = handoff["target"]
+    if repo == ALLOCATOR:
+        pattern = r"IO-[1-9][0-9]*/[a-z0-9]+(?:-[a-z0-9]+)*"
+        if (not re.fullmatch(pattern, item["branch"]) or item["ticket"] != item["branch"].split("/")[0]
+                or (target and not re.fullmatch(pattern, target))):
+            raise ValueError("Allocator One requires a matching IO ticket and IO-123/short-name branch.")
+    if item["state"] == "merged":
+        if db.execute("SELECT 1 FROM turnovers WHERE repo=? AND pr=?", (repo, item["pr"])).fetchone():
+            raise ValueError("This PR already handed off its lane.")
+        if item["base"] != settings["reuse_base"] or handoff["parent"] is not None:
+            raise ValueError("Check merged PR base and parent.")
+        if item["holds"]:
+            raise ValueError(", ".join(item["holds"]))
+        if (item["review"] != "approved" or evidence["review"]["gate"] != "passed" or not evidence.get("ci")
+                or any(set(c["checks"].values()) != {"success"} for c in evidence["ci"])):
+            raise ValueError("Missing CI or attested review gate.")
+        if parked and not target:
+            raise ValueError("Parked. Waiting for an independent assignment.")
+        op = "reset" if target else "park"
+    else:
+        if parked or not target or not evidence.get("ticket") or evidence["ticket"]["state"] != "open":
+            raise ValueError("Keep the open PR in its lane.")
+        if any(h in item["holds"] for h in ("scope decision", "ticket read-back", "unanswered ticket questions")):
+            raise ValueError("Check Harness read-back and scope.")
+        if target == item["branch"] and handoff["parent"] is None:
+            op = "resume"
+        elif handoff["parent"] == item["pr"] and target != item["branch"]:
+            if item["ci"] != "passed" or item["review"] in ("changes", "failed") or evidence.get("review", {}).get("gate") == "failed":
+                raise ValueError("Parent CI or review needs attention. Keep its branch.")
+            op = "stack"
+        else:
+            raise ValueError("Stacking requires an explicit open parent PR.")
+    if op in ("reset", "stack"):
+        if repo == ALLOCATOR:
+            ticket = target.split("/")[0]
+            if ticket == item["ticket"] or git("for-each-ref", "--format=%(worktreepath)",
+                                               "refs/heads/" + ticket + "/", cwd=root):
+                raise ValueError("This IO ticket is already assigned to a worktree.")
+        if (target == settings["reuse_base"] or target == item["branch"]
+                or git("for-each-ref", "--format=%(refname)", "refs/heads/" + target,
+                       "refs/remotes/origin/" + target, cwd=root)):
+            raise ValueError("Destination is reserved or already exists.")
+    payload = dict(version=2, repository=repo, lane=row["id"], kind="external", workspace=str(root),
+                   operation=op, branch=row["branch"], head=row["head"], pr=item["pr"], target=target,
+                   merge=item["merge"], base=settings["reuse_base"])
+    # Observation timestamps and retries must never mint another authorization.
+    payload["request_id"] = digest(json.dumps(payload, sort_keys=True))
+    if approval and db.execute("SELECT 1 FROM adapter_requests WHERE request=?", (payload["request_id"],)).fetchone():
+        raise ValueError("Already handled by controller.")
+    return payload, item
+
+
+def managed_send(db, common, payload, item, token, mask):
+    directory = state_directory(common)
+    root = Path(payload["workspace"])
+    with ExitStack() as locks:
+        fds = tuple(locks.enter_context(workspace_lock(directory, key))
+                    for key in ("managed", str(root), f"github:{payload['repository']}:{item['pr']}"))
+
+        def check():
+            settings, repo, rows, current, _ = managed_pool(common)
+            approval = managed_approval(db)
+            if not approval or current != token or approval["token"] != token:
+                raise ValueError("Pool approval changed. Preview again.")
+            row = next((r for r in rows if r["path"] == str(root)), None)
+            if not row or managed_decision(db, common, settings, repo, row, approval) != (payload, item):
+                raise ValueError("Handoff changed. Preview again.")
+            if next(lane_processes(root, approved=json.loads(approval["protected"])), None):
+                raise ValueError("Another process is using this worktree.")
+            return settings["reuse_adapter"]
+
+        check()
+        op = payload["operation"]
+        plan = dict(op="stack" if op == "resume" else op, name=payload["target"],
+                    repo=payload["repository"], base_ref=payload["base"], head=payload["head"],
+                    parked=payload["head"] if not payload["branch"] else None, goal=op in ("stack", "reset"),
+                    sources=[dict(item=item, branch=item["branch"], head=item["head"])])
+        base = verify_remote(plan, root, fds)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            adapter = check()
+            db.execute("INSERT INTO adapter_requests VALUES(?,?,'unconfirmed')",
+                       (payload["request_id"], str(root)))
+        request = dict(payload, start=base, expires=item["evidence"]["observed_at"] + FOLLOW_TTL)
+        result = controller_exchange(adapter, common, request, fds, mask)
+        expected = payload["target"] or "HEAD@" + base
+        if (result.get("head") != base or result.get("branch") != payload["target"]
+                or branch_name(root) != expected or snapshot(root) != (base, False)):
+            raise ValueError("Unconfirmed controller result. Inspect " + payload["request_id"])
+        with db:
+            db.execute("UPDATE adapter_requests SET state='completed' WHERE request=?", (payload["request_id"],))
+            # A park may be followed by one assignment. After a reset the
+            # merge is spent, even if the owner checks out the old branch.
+            if op == "reset":
+                db.execute("INSERT INTO turnovers(repo,pr,landed) VALUES(?,?,?)",
+                           (payload["repository"], item["pr"], item["merge"]))
+            if op == "park":
+                db.execute("INSERT OR REPLACE INTO managed_parked VALUES(?,?,?,?)",
+                           (str(root), payload["lane"], base, payload["pr"]))
+            else:
+                db.execute("DELETE FROM managed_parked WHERE workspace=?", (str(root),))
+        return dict(payload, start=base, state="completed")
+
+
+def managed(args, root, common, mask):
+    directory = state_directory(common)
+    active = args.once or args.watch
+    if (active or args.approve is not None or args.disable) and root != common.parent:
+        raise ValueError("Run the managed controller from the primary checkout.")
+    if args.disable:
+        with workspace_lock(directory, "managed"), closing(database(directory)) as db, db:
+            db.execute("DELETE FROM managed_approval")
+        print("Managed handoffs disabled. Receipts and worktrees retained.")
+        return
+    with closing(database(directory, read_only=not (active or args.approve))) as db:
+        previous = None
+        while True:
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+            if args.watch:
+                cursor = db.execute("SELECT MAX(rowid) FROM pull_history").fetchone()[0]
+            settings, repo, rows, token, holds = managed_pool(common)
+            approval = managed_approval(db)
+            approved = bool(approval and token and approval["token"] == token)
+            if args.approve is not None:
+                if not token or token != args.approve:
+                    raise ValueError("Managed profile or registry changed. Preview again.")
+                if approved:
+                    print("Already approved. Existing handoffs retained.")
+                    return
+                with workspace_lock(directory, "managed"), db:
+                    protected = set()
+                    list(lane_processes(common.parent, register=protected))
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("DELETE FROM managed_approval")
+                    db.execute("INSERT INTO managed_approval SELECT ?,COALESCE(MAX(rowid),0),? FROM pull_history",
+                               (token, json.dumps(sorted(protected))))
+                print("Managed handoffs approved for future owner snapshots. No work started.")
+                return
+            if active and not approved:
+                if previous and not approval:
+                    print("Managed approval revoked. Watch stopped.", file=sys.stderr)
+                    return
+                raise ValueError("Managed handoffs require current approval. Preview dev factory managed.")
+            report = dict(repository=repo, approved=approved, approval=token, holds=holds, lanes=[],
+                          adapter=(settings["reuse_adapter"] or [None])[0])
+            failed = False
+            for row in rows:
+                lane = dict(lane=row["id"], branch=row["branch"], head=row["head"])
+                report["lanes"].append(lane)
+                try:
+                    payload, item = managed_decision(db, common, settings, repo, row, approval if approved else None)
+                    lane.update(operation=payload["operation"], target=payload["target"], pr=item["pr"])
+                    if active:
+                        lane.update(managed_send(db, common, payload, item, token, mask))
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    lane["hold"] = safe_line(str(exc))
+                    failed |= "operation" in lane or str(exc).startswith("Unconfirmed controller request")
+            if report != previous:
+                if args.json:
+                    print(json.dumps(report), flush=True)
+                else:
+                    print("Agent Grid · " + ("approved" if approved else "observe only") + " · " + repo)
+                    if report["adapter"]:
+                        print(safe_line("Controller · " + report["adapter"]))
+                        if "--seed-dev" in settings["reuse_adapter"]:
+                            print("Reset will erase and reseed the external lane's local development database.")
+                    for hold in holds:
+                        print("Hold · " + hold)
+                    for lane in report["lanes"]:
+                        status = lane.get("hold") or lane["operation"] + " " + (lane["target"] or "")
+                        print(safe_line(f"{lane['lane']}  {lane['branch'] or 'detached'} · {status} {lane.get('state','')}").rstrip())
+                    if token and not approved:
+                        print("Review this external pool, adapter and settings, then dev factory managed --approve " + token)
+                    sys.stdout.flush()
+                previous = report
+            if not args.watch:
+                return int(args.once and failed)
+            # Unrelated task, check or lesson writes never cause a GitHub read.
+            while True:
+                while db.execute("PRAGMA data_version").fetchone()[0] == version:
+                    time.sleep(1)
+                version = db.execute("PRAGMA data_version").fetchone()[0]
+                if (db.execute("SELECT MAX(rowid) FROM pull_history").fetchone()[0] != cursor
+                        or managed_approval(db) != approval):
+                    break
+
+
+def controller_exchange(adapter, common, payload, fds, mask):
+    key = payload["request_id"]
+    legacy = payload["version"] == 1
+    try:
+        result = subprocess.run(adapter, cwd=common.parent, input=json.dumps(payload).encode(),
+                                capture_output=True, timeout=30 if legacy else 600, pass_fds=fds, umask=mask, check=True)
+        receipt = json.loads(result.stdout, object_pairs_hook=unique_keys)
+        if (not isinstance(receipt, dict) or receipt.get("request_id") != key
+                or receipt.get("state") != ("accepted" if legacy else "completed")):
+            raise ValueError()
+        return receipt
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        raise ValueError("Request unconfirmed. Check the controller before resolving " + key) from None
+
+
 def request_handoff(args, root, common, settings, mask, preview):
     # The controller revalidates ownership and authorizes the transition.
     # DSM records only the request receipt, never a parallel task or queue.
@@ -4381,6 +4736,8 @@ def request_handoff(args, root, common, settings, mask, preview):
             return
         with closing(database(directory)) as db:
             with db:
+                if managed_approval(db):
+                    raise ValueError("Managed automation owns requests. Inspect dev factory managed.")
                 claim = reuse_claim(db, root)
                 if claim and claim["pending"]:
                     raise ValueError("Inspect interrupted local handoff before contacting the controller.")
@@ -4392,14 +4749,7 @@ def request_handoff(args, root, common, settings, mask, preview):
                                   (key, str(root))).rowcount:
                     print("Request already accepted. Inspect the controller for progress.")
                     return
-            try:
-                result = subprocess.run(adapter, cwd=common.parent, input=json.dumps(payload).encode(),
-                                        capture_output=True, timeout=30, pass_fds=(lock,), umask=mask, check=True)
-                receipt = json.loads(result.stdout, object_pairs_hook=unique_keys)
-                if not isinstance(receipt, dict) or receipt.get("request_id") != key or receipt.get("state") != "accepted":
-                    raise ValueError()
-            except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-                raise ValueError("Request unconfirmed. Check the controller before resolving " + key) from None
+            controller_exchange(adapter, common, payload, (lock,), mask)
             with db:
                 db.execute("UPDATE adapter_requests SET state='accepted' WHERE request=?", (key,))
             print("Request accepted. Inspect the controller for progress.")
@@ -4437,9 +4787,16 @@ def reuse_lane(args, root, common, settings, mask):
         print(safe_line(f"{row['id']} · {row['branch']} · {row['head']} · " + (", ".join(row["holds"]) or "verify idle")))
         if row["kind"] == "external":
             print("Return the persistent lane to its controller. Never use numbered slot recycling.")
+            print("Inspect owner handoffs with dev factory managed.")
         elif row["kind"] == "slot":
             print("Keep the slot for related work. Only its owner can authorize assignment closeout.")
         with closing(database(directory, read_only=True)) as db:
+            if row["kind"] == "external" and settings["reuse_adapter"] and (repo := github_origin(root)):
+                try:
+                    payload, _ = managed_decision(db, common, settings, repo, row, managed_approval(db))
+                    print(safe_line(f"Owner proposal · {payload['operation']} {payload['target'] or ''} · verify approval in primary"))
+                except ValueError as exc:
+                    print(safe_line("Hold · " + str(exc)))
             for item in tracked(db, github_origin(root), branch=row["branch"]) if row["branch"] else []:
                 print(follow_text(item))
                 if item["head"] != row["head"] or not item["local_branch"]:
@@ -5599,6 +5956,8 @@ def main():
     original_mask = os.umask(0o077)
     if action == "onboard" or (action == "run" and not profile_path(common).exists()):
         return onboard(args, root, common)
+    if action == "managed":
+        return managed(args, root, common, original_mask)
     if action == "lanes":
         return show_lanes(args, root, common)
     if action == "follow":
@@ -5845,6 +6204,7 @@ dev() {
             echo -e "  ${BLUE}dev factory reuse${NC}            Preview a handoff (--enable, --watch, --next, --disable)"
             echo -e "  ${BLUE}dev factory reuse --reset${NC}    Take the next goal on a fresh branch, or --park to wait"
             echo -e "  ${BLUE}dev factory reuse --stack ID${NC} Branch a queued goal here, or --resume TASK to switch back"
+            echo -e "  ${BLUE}dev factory managed${NC}          Inspect Agent Grid handoffs (--approve TOKEN, --once, --watch)"
             echo -e "  ${BLUE}dev factory lanes${NC}            Inspect worktrees and reuse holds (--json)"
             echo -e "  ${BLUE}dev factory follow <PR>${NC}      Read cached PR evidence (--refresh or --import FILE)"
             echo -e "  ${BLUE}dev factory retro --merges${NC}   Show outstanding QA and retros for tracked merges"

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "source": "agent-grid",
+  "observed_at": 1767225600,
+  "repository": "allocator-one/allocator-one",
+  "pr": 42,
+  "head": "1111111111111111111111111111111111111111",
+  "base": "main",
+  "base_sha": "2222222222222222222222222222222222222222",
+  "merge": "3333333333333333333333333333333333333333",
+  "policy": "owner-policy-revision",
+  "ticket": {
+    "id": "IO-123",
+    "state": "closed",
+    "revision": "r3",
+    "comment": "c12",
+    "seen": {"revision": "r3", "comment": "c12"},
+    "scope": true,
+    "questions": false,
+    "readback": "closed"
+  },
+  "ci": [{"run": 710, "attempt": 2, "checks": {"unit": "success", "integration": "success"}}],
+  "review_owner": "controller",
+  "review": {"state": "approved", "gate": "passed", "receipt": "attested-run-308", "round": 2, "limit": 4},
+  "qa": {"state": "posted", "receipt": "c12", "environment": "staging"},
+  "retro": {"state": "reviewed", "receipt": "retro-42"},
+  "handoff": {"lane": "external:4", "idle": true, "dependents": [], "target": "IO-456/export", "parent": null}
+}
