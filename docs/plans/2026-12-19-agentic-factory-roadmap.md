@@ -96,7 +96,7 @@ into this release. Start with one approved linked directory, a verified merge,
 a fresh branch and one queued independent goal. Retain the original branch and
 receipt. Leave managed lifecycle decisions with their controller. A failed
 preparation must preserve files, hold the claim and prevent a second launch.
-Shared capacity planning and automated recovery across lanes remain in v3.18.
+Shared capacity planning and automated recovery across lanes remain follow-up work.
 
 Further context goals
 
@@ -108,7 +108,17 @@ Further context goals
 
 **Exit test.** A ledger lesson appears once in a matching task, never in unrelated help or another clone. Retiring it removes it from the next brief. Mandatory guidance survives a full optional budget. An unchanged prompt never causes a fresh paid dispatch on refresh.
 
-### v3.18 · Coordinate overlapping lanes and shared resources
+### v3.18 · Reuse one lane across related or independent tasks
+
+1. [Reset or park](../factory.md#choose-one-transition) after verifying every task in a stack. Preserve branches, files, the project database and history. Use the existing queue only for standalone work.
+2. Pin parent commits, switch back to saved tasks and keep handoffs independent from model dispatch. Require explicit approval of Git-only evidence outside GitHub.
+3. Leave managed projects in control. Support an optional request and receipt interface that rejects ambiguous retries.
+
+**Retro signal.** Count prevented duplicate dispatches, stale parents, rejected closeouts and avoidable setup work.
+
+**Exit test.** Stack a selected goal, return to the original task, preserve both histories and hold an incomplete stack. Park a completed lane without taking a goal, then reuse the directory. Verify no agent dispatch for manual transitions.
+
+### Follow-up · Coordinate overlapping lanes and shared resources
 
 1. Record declared path ownership, ports, database reservations and exclusive tools where the project exposes them. Compare predicted overlap at assignment and observed overlap after edits. Unknown dependencies remain visible. Require a decision for shared schemas and incompatible resource reservations.
 2. Keep the current slot cap and per-worktree locks. Query an external controller instead of claiming its resources locally. Reconcile a surviving worker before freeing a slot. Check provisioning outcomes and required files even when a custom hook exits zero.

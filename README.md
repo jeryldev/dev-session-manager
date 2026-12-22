@@ -155,14 +155,24 @@ optional. The project keeps control of merge, assignments and workspace reuse.
 
 ### Reuse a worktree for the next task
 
-Press **prefix + F**, then **u** to preview the selected lane. In managed
-projects the existing controller retains ownership. In a standalone GitHub
-project, [approve a dedicated linked lane](docs/factory.md#reuse-a-dedicated-lane)
-with `dev factory reuse --enable`. Run `dev factory reuse --watch` to wait for a
-verified closeout and start one queued goal on a fresh branch from `origin/main`.
+Press **prefix + F**, then **u** for a local preview. Use
+`dev factory lanes` to find the branch, task and holds. In a standalone
+project, [approve a dedicated linked worktree](docs/factory.md#reuse-a-dedicated-lane)
+once with `dev factory reuse --enable` on GitHub or
+`dev factory reuse --enable --git-only` for other Git repositories.
 
-This requires a local automation profile and a trusted post-merge snapshot.
-Use `dev factory reuse --dry-run` to inspect readiness without launching an agent.
+| From the lane | Result in the same directory |
+|---|---|
+| `dev factory reuse --reset` | After closeout, start the oldest queued goal on a fresh branch from the configured base. |
+| `dev factory reuse --stack 2` | Start queued goal 2 from the current topic and record its parent. |
+| `dev factory reuse --resume 1` | Switch back to task 1 in this stack with its history intact. |
+| `dev factory reuse --park` | After closeout, wait at the verified base without taking a goal. |
+
+Add `--dry-run` to preview any switch. None of these four commands starts a
+local agent. For an automated build through review, use `--next` or
+`--watch` with an automation profile. GitHub closeout requires a trusted
+post-merge snapshot. Managed projects keep their existing controller and queue.
+
 Compact builder briefs carry at most two applicable optional lessons. Reviewers
 receive the task and evidence without the builder's handoff notes.
 

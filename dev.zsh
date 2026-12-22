@@ -8,7 +8,7 @@
 # Repository: https://github.com/jeryldev/dev-session-manager
 
 # Version
-DEV_VERSION="3.17.0"
+DEV_VERSION="3.18.0"
 
 # This file, sourced or executed: key bindings run it again from tmux. Made
 # absolute but not resolved: Homebrew's bin/dev is a symlink into a versioned
@@ -1877,9 +1877,16 @@ def parser():
         "--json", action="store_true")
     reuse = command("reuse", "preview or supervise a clean linked worktree handoff")
     reuse.description = ("Default is a local preview. Run inside the dedicated linked lane. "
-                         "Only --next and --watch can fetch, switch branches and start paid work.")
+                         "Reset, stack, resume and park switch safely without starting agents. "
+                         "Only --next and --watch launch the scheduler.")
     transition = reuse.add_mutually_exclusive_group()
-    transition.add_argument("--dry-run", action="store_true", help="inspect cached evidence only (default)")
+    reuse.add_argument("--dry-run", action="store_true", help="preview a transition using local state only")
+    reuse.add_argument("--git-only", action="store_true", help="with --enable, approve Git ancestry checks outside GitHub")
+    transition.add_argument("--reset", action="store_true", help="take the first queued goal on a fresh base branch")
+    transition.add_argument("--stack", metavar="GOAL", help="branch a queued dependent goal from the current topic")
+    transition.add_argument("--resume", metavar="TASK", help="return to an existing task in this stack without dispatch")
+    transition.add_argument("--park", action="store_true", help="detach at the verified base without taking a goal")
+    transition.add_argument("--resolve-request", metavar="ID", help="clear an uncertain adapter request after checking with its owner")
     transition.add_argument("--enable", action="store_true", help="approve this dedicated lane and local profile")
     transition.add_argument("--disable", action="store_true", help="revoke approval and release any interrupted claim")
     transition.add_argument("--next", action="store_true", help="verify closeout, then start one queued goal")
@@ -2061,7 +2068,8 @@ def project(args, root, common, linked):
     grid = tools["owner"] == "agent-grid"
     profile = profile_path(common)
     defaults = {"workflow": [], "checks": {}, "linked_only": grid, "requires": [], "mode": "build",
-                "guarded_merge": False, "automation": None, "contract": None, "reuse_prepare": None}
+                "guarded_merge": False, "automation": None, "contract": None, "reuse_prepare": None,
+                "reuse_base": "main", "reuse_adapter": None}
     if args.action == "profile" and args.init:
         profile.parent.mkdir(parents=True, exist_ok=True)
         with profile.open("x") as f:
@@ -2070,7 +2078,7 @@ def project(args, root, common, linked):
         return
     data = json.loads(profile.read_text()) if profile.exists() else {}
     if not isinstance(data, dict) or data.keys() - defaults.keys():
-        raise ValueError("Invalid profile. Expected workflow, checks, requires, mode, guarded_merge, automation, contract, reuse_prepare and linked_only.")
+        raise ValueError("Invalid profile. Expected workflow, checks, requires, mode, guarded_merge, automation, contract, reuse_prepare, reuse_base, reuse_adapter and linked_only.")
     settings = {**defaults, **data}
     if type(settings["guarded_merge"]) is not bool:
         raise ValueError("guarded_merge must be true or false.")
@@ -2084,6 +2092,13 @@ def project(args, root, common, linked):
         raise ValueError("Expected workflow to be a list of strings and linked_only a boolean.")
     if settings["reuse_prepare"] is not None and not (settings["reuse_prepare"] and strings(settings["reuse_prepare"])):
         raise ValueError("reuse_prepare must be a nonempty argument list.")
+    base = settings["reuse_base"]
+    if (not isinstance(base, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", base)
+            or ".." in base or "//" in base or base.endswith(("/", ".", ".lock"))):
+        raise ValueError("reuse_base must be a branch name.")
+    adapter = settings["reuse_adapter"]
+    if adapter is not None and (not adapter or not strings(adapter) or not Path(adapter[0]).is_absolute()):
+        raise ValueError("reuse_adapter must be an argument list with an absolute executable path.")
     required = settings["requires"]
     if not strings(required) or any(Path(name).is_absolute() or ".." in Path(name).parts for name in required):
         raise ValueError("Profile requires must list relative filenames in this checkout.")
@@ -2444,6 +2459,10 @@ def database(directory, read_only=False):
         CREATE INDEX IF NOT EXISTS history_by_pull ON pull_history(repo,pr);
         CREATE TABLE IF NOT EXISTS turnovers(
             repo TEXT, pr INTEGER, previous INTEGER, task INTEGER, landed TEXT, PRIMARY KEY(repo,pr));
+        CREATE TABLE IF NOT EXISTS adapter_requests(
+            request TEXT PRIMARY KEY, workspace TEXT NOT NULL, state TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS lane_links(
+            child INTEGER PRIMARY KEY, parent INTEGER NOT NULL, head TEXT NOT NULL, pr INTEGER);
         CREATE TABLE IF NOT EXISTS reuse_lanes(
             workspace TEXT PRIMARY KEY, identity TEXT NOT NULL, task INTEGER NOT NULL,
             goal INTEGER UNIQUE, pending TEXT, protected TEXT NOT NULL DEFAULT '[]');
@@ -2457,6 +2476,7 @@ def database(directory, read_only=False):
     for table, column, definition in (
         ("tasks", "kind", "TEXT DEFAULT 'general'"),
         ("lessons", "scope", "TEXT"),
+        ("reuse_lanes", "parked", "TEXT"),
         ("reuse_lanes", "protected", "TEXT NOT NULL DEFAULT '[]'"),
     ):
         info = f"PRAGMA table_info({table})"
@@ -3108,6 +3128,9 @@ def render(db, task, report, guidance, settings, review, full=False, automated=F
     steps += ["", f"Workspace  {task['workspace']}  ({task['branch']})",
               f"HEAD  {report['head']}" + ("  (uncommitted edits)" if report["dirty"] else ""),
               f"Mode  {mode}    Risk  {task['risk']}"]
+    parent = stack_parent(db, task["id"])
+    if parent:
+        steps.append(f"Stack parent  {parent['branch']} at {parent['head'][:12]} · target this branch while its PR is open.")
     if managed:
         steps.append("Agent Grid owns assignment and delivery. Resume the assigned workflow only. Do not start another worker or review.")
     if settings["harness"]:
@@ -3170,7 +3193,7 @@ def render(db, task, report, guidance, settings, review, full=False, automated=F
 
 
 def standalone_workflow(settings):
-    return (settings["owner"] == "local" and not settings["learning_marker"]
+    return (settings["owner"] == "local" and not settings.get("reuse_adapter") and not settings["learning_marker"]
             and not settings["harness"] and not settings["rcl"])
 
 
@@ -3832,6 +3855,23 @@ def lane_inventory(root, common):
 
 def show_lanes(args, root, common):
     rows = lane_inventory(root, common)
+    with closing(database(state_directory(common), read_only=True)) as db:
+        for row in rows:
+            claim = reuse_claim(db, row["path"])
+            if not claim:
+                continue
+            if claim["pending"]:
+                row["reuse"] = "pending"
+            elif "parked" in claim.keys() and claim["parked"]:
+                exact = not row["branch"] and claim["parked"] == row["head"]
+                row["reuse"] = "parked" if exact else "changed"
+            else:
+                row["task"] = claim["task"]
+                task = db.execute("SELECT branch FROM tasks WHERE id=?", (claim["task"],)).fetchone()
+                row["reuse"] = "active" if task and task["branch"] == row["branch"] else "changed"
+                parent = stack_parent(db, claim["task"])
+                if parent:
+                    row["parent"] = parent["branch"]
     if args.json:
         print(json.dumps(rows))
         return
@@ -3839,6 +3879,12 @@ def show_lanes(args, root, common):
     for row in rows:
         state = ", ".join(row["holds"]) or "clean · verify idle"
         label = row["branch"] or ("detached" if row["head"] else "unknown")
+        if "reuse" in row:
+            label += " · " + row["reuse"]
+            if "task" in row:
+                label += f" #{row['task']}"
+            if "parent" in row:
+                label += " on " + row["parent"]
         print(safe_line(f"{row['id']}  {label}  {(row['head'] or '')[:10]}  ·  {state}"))
         print(safe_line(f"  {row['path'] or 'unknown path'}  ·  {row['owner']}"))
 
@@ -3947,25 +3993,29 @@ def reuse_identity(root, common):
     admin = Path(git("rev-parse", "--absolute-git-dir", cwd=root)).resolve()
     if common.name != ".git" or admin.parent != common / "worktrees" or not (root / ".git").is_file():
         raise ValueError("Reuse requires a dedicated linked worktree, never the primary checkout.")
-    if not profile_path(common).is_file():
-        raise ValueError("Review dev factory onboard and configure local automation before reuse.")
     repo = github_origin(root)
     if not repo:
-        raise ValueError("Reuse needs a GitHub.com origin and confirmed PR closeout.")
-    identity = [repo, str(admin), profile_path(common).read_text()]
+        remotes = git("remote", cwd=root).splitlines()
+        if remotes and "origin" not in remotes:
+            raise ValueError("Configure origin before approving a remote lane.")
+        url = git("remote", "get-url", "origin", cwd=root) if remotes else None
+        if url and re.search(r"(?:^|[/@])github[.]com[.:/]", url, re.I):
+            raise ValueError("Use a recognized GitHub origin URL. Git-only approval cannot bypass PR evidence.")
+        repo = "git:" + digest(url) if url else "local"
+    profile = profile_path(common)
+    identity = [repo, str(admin), profile.read_text() if profile.exists() else None]
     for path in (admin, root):
         info = path.stat()
         identity.extend([info.st_dev, info.st_ino])
     return repo, digest(json.dumps(identity))
 
 
-def check_lane(root, common, branch, head, *, idle=True, approved=(), register=None):
-    row = next((r for r in lane_inventory(root, common) if r["path"] == str(root)), None)
-    if not row or row["kind"] != "linked" or row["owner"] != "local" or (row["branch"], row["head"]) != (branch, head):
-        raise ValueError("Lane ownership, branch or HEAD changed.")
+def handoff_holds(root, row, *, parked=False):
     # A merged topic's remote ref may have been deleted. Exact head and merge
     # proof are required separately even if the local upstream looks current.
     holds = [h for h in row["holds"] if h not in ("no upstream", "upstream unknown")]
+    if parked and "detached" in holds:
+        holds.remove("detached")  # caller has pinned and verified the parked SHA
     admin = Path(git("rev-parse", "--absolute-git-dir", cwd=root))
     if any((admin / name).exists() for name in ("index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD",
             "REVERT_HEAD", "BISECT_START", "rebase-apply", "rebase-merge", "sequencer")):
@@ -3974,37 +4024,51 @@ def check_lane(root, common, branch, head, *, idle=True, approved=(), register=N
     if any(entry[:1].islower() or entry.startswith("S ") for entry in
            git("ls-files", "-v", "-z", cwd=root).split("\0")):
         holds.append("hidden index entries")
+    return holds
+
+
+def check_lane(root, common, branch, head, *, idle=True, approved=(), register=None):
+    row = next((r for r in lane_inventory(root, common) if r["path"] == str(root)), None)
+    if not row or row["kind"] != "linked" or row["owner"] != "local" or (row["branch"], row["head"]) != (branch, head):
+        raise ValueError("Lane ownership, branch or HEAD changed.")
+    holds = handoff_holds(root, row, parked=branch is None)
     if holds:
         raise ValueError("Reuse held: " + ", ".join(holds))
     if idle and next(lane_processes(root, approved=approved, register=register), None):
         raise ValueError("Another local process is using this worktree. Stop it before reuse.")
 
 
-def reuse_task(db, root, branch):
-    task = db.execute("SELECT * FROM tasks WHERE workspace=? ORDER BY id DESC LIMIT 1", (str(root),)).fetchone()
-    if not task or task["branch"] != branch or task["mode"] != "build" or branch == "main":
+def reuse_task(db, root, branch, base, *, latest=False):
+    sql = "SELECT * FROM tasks WHERE workspace=?" + ("" if latest else " AND branch=?")
+    params = (str(root),) if latest else (str(root), branch)
+    task = db.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone()
+    if not task or task["branch"] != branch or task["mode"] != "build" or branch == base:
         raise ValueError("Expected the latest build task on its assigned topic branch.")
     return task["id"]
 
 
 def reuse_claim(db, root):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='reuse_lanes'").fetchone():
-        return db.execute("SELECT * FROM reuse_lanes WHERE workspace=?", (str(root),)).fetchone()
+        return db.execute("SELECT * FROM reuse_lanes WHERE workspace=? AND identity<>''", (str(root),)).fetchone()
 
 
 class AwaitingEvidence(ValueError):
     """Only local queue or closeout changes can wake a waiting handoff."""
 
 
-def closeout(db, repo, branch, head, task):
+def completed_task(db, task):
     if (event := last_step(db, task)) and event["state"] != "approved":
         raise AwaitingEvidence("Finish the current scheduled task and its review first.")
     if (delivery := last_delivery(db, task)) and delivery["state"] == "unconfirmed":
         raise AwaitingEvidence("Unconfirmed delivery. Inspect the current agent first.")
+
+
+def closeout(db, repo, branch, head, task, base):
+    completed_task(db, task)
     pulls = [p for p in tracked(db, repo, branch=branch) if p["local_branch"]]
-    matches = [p for p in pulls if p["head"] == head and p["state"] == "merged" and p["base"] == "main"]
+    matches = [p for p in pulls if p["head"] == head and p["state"] == "merged" and p["base"] == base]
     if len(matches) != 1 or any(p["state"] == "open" for p in pulls):
-        raise AwaitingEvidence("Need one confirmed merge to main for this exact HEAD and no open PR. Check dev factory follow.")
+        raise AwaitingEvidence(f"Need one confirmed merge to {base} for this exact HEAD and no open PR. Check dev factory follow.")
     item, = matches
     if item["holds"]:
         raise AwaitingEvidence("Closeout held: " + ", ".join(item["holds"]))
@@ -4027,121 +4091,343 @@ def next_branch(goal):
     return prefix + ("-" + slug if slug else "")
 
 
-def reuse_plan(db, root, common):
+def stack_parent(db, task):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lane_links'").fetchone():
+        return None
+    return db.execute("""SELECT t.branch,l.head,l.pr,l.parent FROM lane_links l JOIN tasks t ON t.id=l.parent
+                         WHERE l.child=?""", (task,)).fetchone()
+
+
+def stack_members(db, task, root):
+    # Walk both ways so switching to a parent cannot hide unfinished children.
+    rows = db.execute("""WITH RECURSIVE family(id) AS (
+        SELECT ? UNION SELECT CASE WHEN l.parent=f.id THEN l.child ELSE l.parent END
+        FROM family f JOIN lane_links l ON l.parent=f.id OR l.child=f.id)
+        SELECT id,branch FROM tasks JOIN family USING(id) WHERE workspace=? ORDER BY id""", (task, str(root)))
+    return {row["id"]: row["branch"] for row in rows}
+
+
+def check_stack(db, task, root):
+    seen = set()
+    while parent := stack_parent(db, task):
+        if task in seen or git("rev-parse", "--verify", "refs/heads/" + parent["branch"], cwd=root) != parent["head"]:
+            raise ValueError("Stack parent changed. Reconcile the child before continuing.")
+        if parent["pr"]:
+            pulls = tracked(db, github_origin(root), parent["pr"])
+            if (not pulls or pulls[0]["head"] != parent["head"] or pulls[0]["branch"] != parent["branch"]
+                    or pulls[0]["state"] not in ("open", "merged") or not pulls[0]["local_branch"]):
+                raise ValueError("Stack parent changed. Inspect dev factory follow before continuing.")
+        seen.add(task)
+        task = parent["parent"]
+
+
+def github_lane(repo):
+    return repo != "local" and not repo.startswith("git:")
+
+
+def reuse_plan(db, root, common, args, base):
     claim = reuse_claim(db, root)
     if not claim:
         raise ValueError("Dedicated lane approval required. Inspect ownership before reuse --enable.")
     if claim["pending"]:
         raise ValueError("Interrupted handoff. Inspect the branch and queued goal before reuse --disable. " + claim["pending"])
     repo, identity = reuse_identity(root, common)
+    parked = claim["parked"] if "parked" in claim.keys() else None
     branch, head = branch_name(root), git("rev-parse", "HEAD", cwd=root)
-    task = reuse_task(db, root, branch)
-    if identity != claim["identity"] or task != claim["task"]:
+    op = args.operation or "reset"
+    task = claim["task"]
+    if identity != claim["identity"]:
         raise ValueError("Lane, task or profile changed. Review before renewing approval.")
-    goals = queued(db)
-    if not goals:
-        raise AwaitingEvidence("Queue empty. Add an independent goal with dev factory queue.")
-    item = closeout(db, repo, branch, head, task)
-    goal = goals[0]
-    if db.execute("SELECT 1 FROM reuse_lanes WHERE goal=?", (goal["id"],)).fetchone():
-        raise ValueError("This goal is reserved by an interrupted handoff. Inspect its lane.")
-    name = next_branch(goal)
-    if db.execute("SELECT 1 FROM tasks WHERE branch=?", (name,)).fetchone():
-        raise ValueError("A previous task used this destination. Choose a new queued goal.")
-    if git("for-each-ref", "--format=%(refname)", "refs/heads/" + name, "refs/remotes/origin/" + name, cwd=root):
-        raise ValueError("Destination branch already exists. Inspect the queued goal.")
-    return dict(repo=repo, identity=identity, task=task, item=item, goal=goal, name=name,
+    if parked:
+        if branch != "HEAD@" + parked or head != parked or op != "reset":
+            raise ValueError("Expected a parked lane at its recorded commit. Only reset can take a new goal.")
+        branch = None
+        members = {}
+    else:
+        if task != reuse_task(db, root, branch, base):
+            raise ValueError("Lane task changed. Review before renewing approval.")
+        members = stack_members(db, task, root) if "parked" in claim.keys() else {task: branch}
+    plan = dict(repo=repo, identity=identity, task=task, branch=branch, head=head, op=op,
+                base_ref=base, name=None, goal=None, target=None, sources=[], parked=parked,
                 protected=json.loads(claim["protected"]) if "protected" in claim.keys() else [])
+    if op == "resume":
+        target = next((i for i in members if str(i) == args.resume), None)
+        if not target or target == task:
+            raise ValueError("Choose a different task in this stack. Use dev factory resume on the current task.")
+        check_stack(db, target, root)
+        plan.update(name=members[target], target=target)
+    if op == "stack":
+        check_stack(db, task, root)
+        completed_task(db, task)
+    for member, ref in members.items():
+        if (op == "stack" and member != task) or (op == "resume" and member not in (task, plan["target"])):
+            continue
+        if member != task:
+            if member != reuse_task(db, root, ref, base):
+                raise ValueError("A task in this stack was replaced. Inspect its history.")
+            if git("for-each-ref", "--format=%(worktreepath)", "refs/heads/" + ref, cwd=root):
+                raise ValueError("A stack branch is checked out in another worktree.")
+        tip = git("rev-parse", "--verify", "refs/heads/" + ref, cwd=root)
+        item = None
+        if op == "resume":
+            event, delivery = last_step(db, member), last_delivery(db, member)
+            if (event and event["state"] == "running") or (delivery and delivery["state"] == "unconfirmed"):
+                raise ValueError("Inspect the interrupted job or unconfirmed delivery before switching.")
+        elif op == "stack" and github_lane(repo):
+            pulls = [p for p in tracked(db, repo, branch=ref) if p["local_branch"] and p["state"] == "open"]
+            if len(pulls) != 1 or pulls[0]["head"] != tip or pulls[0]["freshness"] != "current":
+                raise ValueError("Stack needs one current open parent PR at this exact HEAD. Refresh dev factory follow.")
+            item = pulls[0]
+        elif op != "stack":
+            if github_lane(repo):
+                item = closeout(db, repo, ref, tip, member, base)
+            else:
+                completed_task(db, member)
+                if (args.next or args.watch) and db.execute(
+                        "SELECT 1 FROM tasks WHERE id=? AND base=?", (member, tip)).fetchone():
+                    raise ValueError("Git-only task unchanged since assignment. Check completion before manual --reset.")
+        plan["sources"].append(dict(task=member, branch=ref, head=tip, item=item))
+    if op in ("stack", "reset"):
+        goals = queued(db)
+        if not goals:
+            raise AwaitingEvidence("Queue empty. Add an independent goal with dev factory queue.")
+        goal = goals[0] if op == "reset" else next((g for g in goals if str(g["id"]) == args.stack), None)
+        if not goal:
+            raise ValueError("Choose a queued goal ID from dev factory queue.")
+        if db.execute("SELECT 1 FROM reuse_lanes WHERE goal=?", (goal["id"],)).fetchone():
+            raise ValueError("This goal is reserved by an interrupted handoff. Inspect its lane.")
+        name = next_branch(goal)
+        if name == base or db.execute("SELECT 1 FROM tasks WHERE branch=?", (name,)).fetchone():
+            raise ValueError("A previous task used this destination. Choose a new queued goal.")
+        if git("for-each-ref", "--format=%(refname)", "refs/heads/" + name, "refs/remotes/origin/" + name, cwd=root):
+            raise ValueError("Destination branch already exists. Inspect the queued goal.")
+        plan.update(name=name, goal=goal)
+    return plan
 
 
-def verify_remote(plan, root, fds):
+def verify_pull(repo, item, stacking):
     from urllib.parse import quote
-    item, repo = plan["item"], plan["repo"]
     try:
-        live = github_observation(repo, item["pr"], verify_ci=True)
+        live = github_observation(repo, item["pr"], verify_ci=not stacking)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError):
         raise ValueError("Cannot verify the live PR. Refresh with dev factory follow before reuse.") from None
-    if any(live[key] != item[key] for key in ("branch", "head", "base", "merge", "merged_at", "local_branch")):
+    if any(live[key] != item[key] for key in ("state", "branch", "head", "base", "merge", "merged_at", "local_branch")):
         raise ValueError("PR changed. Refresh before reusing the lane.")
+    if stacking:
+        return
     if ci_result(live, item["evidence"]) != "passed":
         raise ValueError("Live CI does not match the approved checks.")
     ref = repo.split("/")[0] + ":" + quote(item["branch"], safe="")
     if github_read(f"repos/{repo}/pulls?state=open&head={ref}") != []:
         raise ValueError("Another PR may still need this branch.")
-    # Explicit refspec, no pruning or local main update. Pin the fetched SHA.
+
+
+def verify_remote(plan, root, fds):
+    op, name, repo = plan["op"], plan["name"], plan["repo"]
+    for source in plan["sources"]:
+        if source["item"]:
+            verify_pull(repo, source["item"], op == "stack")
+
     def remote(*argv):
         result = subprocess.run(["git", *argv], cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
                                 env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), timeout=90, pass_fds=fds)
         if result.returncode:
-            raise ValueError("Cannot verify origin/main. Inspect the remote and retry.")
+            raise ValueError("Cannot verify the remote base. Inspect origin and retry.")
         return os.fsdecode(result.stdout)
-    source = "refs/heads/" + item["branch"]
-    refs = dict(line.split("\t")[::-1] for line in remote(
-        "ls-remote", "--heads", "origin", source, "refs/heads/" + plan["name"], "refs/heads/main").splitlines())
-    if refs.get(source, item["head"]) != item["head"] or "refs/heads/" + plan["name"] in refs:
-        raise ValueError("Remote topic changed or destination already exists.")
-    remote("fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head",
-           "origin", "refs/heads/main:refs/remotes/origin/main")
-    base = git("rev-parse", "refs/remotes/origin/main", cwd=root)
-    if base != refs.get("refs/heads/main") or subprocess.run(
-            ["git", "merge-base", "--is-ancestor", item["merge"], base], cwd=root, capture_output=True).returncode:
-        raise ValueError("Cannot verify the landed merge in freshly fetched origin/main.")
+
+    base_ref = plan["base_ref"]
+    if repo != "local":
+        names = {s["branch"] for s in plan["sources"]} | {base_ref}
+        if name:
+            names.add(name)
+        refs = dict(line.split("\t")[::-1] for line in remote(
+            "ls-remote", "--heads", "origin", *("refs/heads/" + n for n in names)).splitlines())
+        if plan["goal"] and "refs/heads/" + name in refs:
+            raise ValueError("Remote destination already exists.")
+        for source in plan["sources"]:
+            remote_head = refs.get("refs/heads/" + source["branch"])
+            if remote_head != source["head"] and (remote_head or op in ("stack", "resume")):
+                raise ValueError("Remote topic missing or changed. Push or reconcile before switching.")
+    if op == "resume":
+        return next(s["head"] for s in plan["sources"] if s["task"] == plan["target"])
+    if op == "stack":
+        return plan["head"]
+    branch_ref = "refs/heads/" + base_ref
+    if repo == "local":
+        base = git("rev-parse", "--verify", branch_ref, cwd=root)
+    else:
+        tracking = "refs/remotes/origin/" + base_ref
+        remote("fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head",
+               "origin", branch_ref + ":" + tracking)
+        base = git("rev-parse", tracking, cwd=root)
+        if base != refs.get(branch_ref):
+            raise ValueError("Remote base changed during fetch. Retry after inspection.")
+    if plan["parked"] and subprocess.run(["git", "merge-base", "--is-ancestor", plan["parked"], base],
+                                         cwd=root, capture_output=True).returncode:
+        raise ValueError("Configured base no longer contains the parked commit. Inspect its history.")
+    for source in plan["sources"]:
+        commit = source["item"]["merge"] if source["item"] else source["head"]
+        if subprocess.run(["git", "merge-base", "--is-ancestor", commit, base], cwd=root, capture_output=True).returncode:
+            raise ValueError("Cannot prove the previous work merged into the selected base.")
     return base
 
 
 def prepare_reuse(args, db, root, common, plan, fds, mask):
-    settings, _, branch = require_local_build(args, root, common)
-    item, goal = plan["item"], plan["goal"]
-    if reuse_plan(db, root, common) != plan:
+    settings, _, missing = project(args, root, common, True)
+    if not standalone_workflow(settings) or settings["mode"] != "build" or missing:
+        raise ValueError("Check workflow ownership, mode and required files.")
+    op, goal, name = plan["op"], plan["goal"], plan["name"]
+    if reuse_plan(db, root, common, args, settings["reuse_base"]) != plan:
         raise ValueError("Handoff changed. Preview again.")
-    check_lane(root, common, branch, item["head"], approved=plan["protected"])
+    check_lane(root, common, plan["branch"], plan["head"], approved=plan["protected"])
     base = verify_remote(plan, root, fds)
     incoming = set(git("ls-tree", "-r", "--name-only", "-z", base, "--",
                        "bin/agent-grid", ".agents/skills", ".claude", "docs/rules", cwd=root).split("\0"))
     if not standalone_workflow(capabilities(root, common, incoming=incoming)):
         raise ValueError("A managed workflow or learning mode owns the new base. No switch made.")
-    check_lane(root, common, branch, item["head"], approved=plan["protected"])
-    pending = json.dumps(dict(previous=branch, head=item["head"], target=plan["name"], base=base, goal=goal["id"]))
-    # Persist intent before the first filesystem transition. A crash never
-    # authorizes a second checkout, hook invocation or assignment.
+    check_lane(root, common, plan["branch"], plan["head"], approved=plan["protected"])
+    queued_id = goal["id"] if goal else None
+    pending = json.dumps(dict(operation=op, previous=plan["branch"], head=plan["head"], target=name,
+                              base=base, goal=queued_id))
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if reuse_plan(db, root, common) != plan:
+        if reuse_plan(db, root, common, args, settings["reuse_base"]) != plan:
             raise ValueError("Handoff changed during verification.")
-        db.execute("UPDATE reuse_lanes SET goal=?,pending=? WHERE workspace=?", (goal["id"], pending, str(root)))
-    result = subprocess.run(["git", "checkout", "--no-overwrite-ignore", "--no-recurse-submodules",
-                             "--no-track", "-b", plan["name"], base], cwd=root, stdin=subprocess.DEVNULL,
-                            capture_output=True, pass_fds=fds, umask=mask)
+        db.execute("UPDATE reuse_lanes SET goal=?,pending=? WHERE workspace=?", (queued_id, pending, str(root)))
+    # The reservation above survives checkout, preparation and process failure.
+    if op == "park":
+        switch = ["--detach", base]
+    elif op == "resume":
+        switch = ["--no-guess", name, "--"]
+    else:
+        switch = ["--no-track", "-b", name, base]
+    result = subprocess.run(["git", "checkout", "--no-overwrite-ignore", "--no-recurse-submodules", *switch],
+                            cwd=root, stdin=subprocess.DEVNULL, capture_output=True, pass_fds=fds, umask=mask)
     if result.returncode:
         raise ValueError("Branch switch failed. Inspect dev factory reuse before recovery.")
-    check_lane(root, common, plan["name"], base, idle=False)
+    check_lane(root, common, name, base, idle=False)
     if not standalone_workflow(capabilities(root, common)) or reuse_identity(root, common)[1] != plan["identity"]:
         raise ValueError("Workflow or profile changed on the new base. Inspect before continuing.")
-    if settings["reuse_prepare"]:
+    if op == "reset" and settings["reuse_prepare"]:
         result = subprocess.run(settings["reuse_prepare"], cwd=root, stdin=subprocess.DEVNULL, pass_fds=fds, umask=mask)
         if result.returncode:
             raise ValueError("Lane preparation failed. Inspect dev factory reuse before recovery.")
-    check_lane(root, common, plan["name"], base, approved=plan["protected"])
+    check_lane(root, common, name, base, approved=plan["protected"])
+    current, _, missing = project(args, root, common, True)
+    if not standalone_workflow(current) or missing:
+        raise ValueError("Workflow changed or required files are missing after preparation.")
     return base
 
 
 def finish_reuse(db, root, common, plan, task):
-    item = plan["item"]
-    if (task["branch"] != plan["name"] or task["base"] != plan["base"]
-            or reuse_identity(root, common)[1] != plan["identity"]
-            or closeout(db, plan["repo"], item["branch"], item["head"], plan["task"]) != item):
+    op, repo = plan["op"], plan["repo"]
+    if (reuse_identity(root, common)[1] != plan["identity"] or snapshot(root) != (plan["base"], False)
+            or branch_name(root) != (plan["name"] or "HEAD@" + plan["base"])):
         raise ValueError("Handoff inputs changed. Inspect dev factory reuse.")
-    db.execute("INSERT INTO turnovers VALUES(?,?,?,?,?)",
-               (plan["repo"], item["pr"], plan["task"], task["id"], item["merge"]))
-    db.execute("UPDATE reuse_lanes SET goal=NULL,pending=NULL,task=? WHERE workspace=?", (task["id"], str(root)))
+    for source in plan["sources"]:
+        item, ref, head = source["item"], source["branch"], source["head"]
+        if git("rev-parse", "--verify", "refs/heads/" + ref, cwd=root) != head:
+            raise ValueError("Source branch changed during handoff.")
+        if op == "stack":
+            if item and tracked(db, repo, item["pr"]) != [item]:
+                raise ValueError("Parent PR changed during handoff.")
+            db.execute("INSERT INTO lane_links VALUES(?,?,?,?)",
+                       (task, source["task"], head, item["pr"] if item else None))
+        elif item:
+            if closeout(db, repo, ref, head, source["task"], plan["base_ref"]) != item:
+                raise ValueError("Closeout changed during handoff.")
+            db.execute("INSERT INTO turnovers VALUES(?,?,?,?,?)",
+                       (repo, item["pr"], source["task"], None if op == "park" else task, item["merge"]))
+    db.execute("UPDATE reuse_lanes SET goal=NULL,pending=NULL,task=?,parked=? WHERE workspace=?",
+               (task, plan["base"] if op == "park" else None, str(root)))
+
+
+def goal_task(lane, branch, base, goal):
+    return dict(workspace=str(lane), branch=branch, goal=goal["goal"], acceptance=goal["goal"],
+                base=base, kind="general", mode="build", risk="high")
+
+
+def assign_goal(db, goal, task, reuse=None, common=None):
+    task["id"] = db.execute("""INSERT INTO tasks(workspace,branch,goal,acceptance,mode,risk,base,kind)
+        VALUES(:workspace,:branch,:goal,:acceptance,:mode,:risk,:base,:kind)""", task).lastrowid
+    if reuse:
+        finish_reuse(db, Path(task["workspace"]), common, reuse, task["id"])
+    if not db.execute("DELETE FROM queue WHERE id=? AND goal=?", (goal["id"], task["goal"])).rowcount:
+        raise ValueError("Queue changed. Preview again.")
+
+
+def request_handoff(args, root, common, settings, mask, preview):
+    # The controller revalidates ownership and authorizes the transition.
+    # DSM records only the request receipt, never a parallel task or queue.
+    adapter = settings["reuse_adapter"]
+    program = Path(adapter[0]).resolve()
+    if (program.is_relative_to(root) or program.is_relative_to(common.parent)
+            or not program.is_file() or not os.access(program, os.X_OK)):
+        raise ValueError("Use a trusted controller executable outside the checkout.")
+    directory = state_directory(common)
+    with (workspace_lock(directory, str(root)) if not preview else nullcontext()) as lock:
+        row = next((r for r in lane_inventory(root, common) if r["path"] == str(root)), None)
+        if not row or row["kind"] == "primary" or not row["head"]:
+            raise ValueError("Select an existing controller-owned linked lane.")
+        holds = handoff_holds(root, row)
+        if holds:
+            raise ValueError("Controller handoff held: " + ", ".join(holds))
+        payload = dict(version=1, operation=args.operation, target=args.stack or args.resume,
+                       workspace=str(root), lane=row["id"], kind=row["kind"], branch=row["branch"], head=row["head"])
+        key = digest(json.dumps(payload, sort_keys=True))
+        payload["request_id"] = key
+        print(safe_line(f"Controller request · {row['id']} · {args.operation} {payload['target'] or ''} · {key}"))
+        if preview:
+            return
+        with closing(database(directory)) as db:
+            with db:
+                claim = reuse_claim(db, root)
+                if claim and claim["pending"]:
+                    raise ValueError("Inspect interrupted local handoff before contacting the controller.")
+                held = db.execute("SELECT request FROM adapter_requests WHERE workspace=? AND state='unconfirmed'",
+                                  (str(root),)).fetchone()
+                if held:
+                    raise ValueError("Check the controller before resolving unconfirmed request " + held["request"])
+                if not db.execute("INSERT OR IGNORE INTO adapter_requests VALUES(?,?,'unconfirmed')",
+                                  (key, str(root))).rowcount:
+                    print("Request already accepted. Inspect the controller for progress.")
+                    return
+            try:
+                result = subprocess.run(adapter, cwd=common.parent, input=json.dumps(payload).encode(),
+                                        capture_output=True, timeout=30, pass_fds=(lock,), umask=mask, check=True)
+                receipt = json.loads(result.stdout, object_pairs_hook=unique_keys)
+                if not isinstance(receipt, dict) or receipt.get("request_id") != key or receipt.get("state") != "accepted":
+                    raise ValueError()
+            except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+                raise ValueError("Request unconfirmed. Check the controller before resolving " + key) from None
+            with db:
+                db.execute("UPDATE adapter_requests SET state='accepted' WHERE request=?", (key,))
+            print("Request accepted. Inspect the controller for progress.")
 
 
 def reuse_lane(args, root, common, settings, mask):
     directory = state_directory(common)
-    preview = not (args.enable or args.disable or args.next or args.watch)
+    args.operation = next((op for op in ("reset", "stack", "resume", "park") if getattr(args, op)), None)
+    if args.git_only and not args.enable:
+        raise ValueError("Use --git-only with --enable.")
+    if any(value is not None and not value.strip() for value in (args.stack, args.resume, args.resolve_request)):
+        raise ValueError("Specify a goal or task.")
+    if args.dry_run and (args.enable or args.disable or args.watch or args.resolve_request):
+        raise ValueError("Preview reset, stack, resume or park separately.")
+    if args.resolve_request:
+        with workspace_lock(directory, str(root)), closing(database(directory)) as db, db:
+            if not db.execute("DELETE FROM adapter_requests WHERE workspace=? AND request=? AND state='unconfirmed'",
+                              (str(root), args.resolve_request)).rowcount:
+                raise ValueError("Expected an unconfirmed request ID for this worktree.")
+            print("Cleared the request hold. No controller action taken.")
+            return
+    preview = args.dry_run or not (args.enable or args.disable or args.next or args.watch or args.operation)
     if not args.disable and (not standalone_workflow(settings) or settings["mode"] != "build"):
         owner = "Agent Grid" if settings["owner"] == "agent-grid" else "project"
         message = f"{owner} controller owns this handoff. Keep its queue, checks and workspace lifecycle."
+        if (args.operation and settings["reuse_adapter"] and settings["mode"] == "build"
+                and not settings["learning_marker"]):
+            return request_handoff(args, root, common, settings, mask, preview)
         if not preview:
             raise ValueError(message)
         print(message)
@@ -4162,7 +4448,10 @@ def reuse_lane(args, root, common, settings, mask):
     with closing(database(directory, read_only=preview)) as db:
         if args.disable:
             with workspace_lock(directory, str(root)), db:
-                db.execute("DELETE FROM reuse_lanes WHERE workspace=?", (str(root),))
+                # Keep a disabled parked marker so the same idle checkout can be reapproved.
+                db.execute("DELETE FROM reuse_lanes WHERE workspace=? AND (parked IS NULL OR pending IS NOT NULL)",
+                           (str(root),))
+                db.execute("UPDATE reuse_lanes SET identity='',protected='[]' WHERE workspace=?", (str(root),))
                 print("Reuse disabled. Files and queued goals unchanged.")
             return
         if args.enable or (preview and not reuse_claim(db, root)):
@@ -4172,24 +4461,50 @@ def reuse_lane(args, root, common, settings, mask):
                 if preview:
                     print("Dedicated lane approval required. Use reuse --enable only after checking exclusive ownership.")
                 repo, identity = reuse_identity(root, common)
-                _, _, branch = require_local_build(args, root, common)
+                if args.enable and args.git_only == github_lane(repo):
+                    raise ValueError("GitHub requires PR evidence. Other projects require explicit --enable --git-only.")
+                branch = branch_name(root)
+                parked = None
+                if branch.startswith("HEAD@"):
+                    prefix = "refs/heads/" if repo == "local" else "refs/remotes/origin/"
+                    parked = git("rev-parse", "--verify", prefix + settings["reuse_base"], cwd=root)
+                    if "parked" in {col["name"] for col in db.execute("PRAGMA table_info(reuse_lanes)")}:
+                        marker = db.execute("SELECT parked FROM reuse_lanes WHERE workspace=? AND identity=''",
+                                            (str(root),)).fetchone()
+                    else:
+                        marker = None
+                    if marker and branch == "HEAD@" + marker["parked"]:
+                        parked = marker["parked"]
+                    elif branch != "HEAD@" + parked or db.execute(
+                            "SELECT 1 FROM tasks WHERE workspace=?", (str(root),)).fetchone():
+                        raise ValueError("Only a new, unused lane detached at the configured base can start parked.")
+                    branch = None
                 protected = set()
                 check_lane(root, common, branch, git("rev-parse", "HEAD"), register=protected)
-                task = reuse_task(db, root, branch)
+                task = 0 if parked else reuse_task(db, root, branch, settings["reuse_base"], latest=True)
                 if protected:
                     print(f"Cannot inspect {len(protected)} protected user process(es). Confirm exclusive lane ownership.")
                 if preview:
                     print(safe_line(f"{repo} · {branch} · local checks passed. Closeout still required."))
                     return
-                db.execute("INSERT INTO reuse_lanes(workspace,identity,task,protected) VALUES(?,?,?,?)",
-                           (str(root), identity, task, json.dumps(sorted(protected))))
-                print(safe_line(f"Approved {root} for {repo}. Use reuse --watch to wait for one handoff."))
+                db.execute("DELETE FROM reuse_lanes WHERE workspace=? AND identity=''", (str(root),))
+                db.execute("INSERT INTO reuse_lanes(workspace,identity,task,protected,parked) VALUES(?,?,?,?,?)",
+                           (str(root), identity, task, json.dumps(sorted(protected)), parked))
+                print(safe_line(f"Approved {root}. Preview with dev factory reuse."))
+                return
+        claim = reuse_claim(db, root)
+        if claim and not claim["pending"] and "parked" in claim.keys() and claim["parked"]:
+            if branch_name(root) != "HEAD@" + claim["parked"] or reuse_identity(root, common)[1] != claim["identity"]:
+                raise ValueError("Parked lane or approved profile changed.")
+            print(f"Lane parked at {claim['parked'][:12]}.")
+            if preview and not queued(db) and not args.operation:
+                check_lane(root, common, None, claim["parked"], approved=json.loads(claim["protected"]))
                 return
         previous = None
         while True:
             version = db.execute("PRAGMA data_version").fetchone()[0]
             try:
-                plan = reuse_plan(db, root, common)
+                plan = reuse_plan(db, root, common, args, settings["reuse_base"])
                 break
             except AwaitingEvidence as exc:
                 if not args.watch:
@@ -4199,12 +4514,33 @@ def reuse_lane(args, root, common, settings, mask):
                     previous = str(exc)
                 while db.execute("PRAGMA data_version").fetchone()[0] == version:
                     time.sleep(1)
-        item = plan["item"]
-        print(safe_line(f"PR #{item['pr']} → origin/main → {plan['name']} · {plan['goal']['goal']}"), flush=True)
+        base = ("" if plan["repo"] == "local" else "origin/") + plan["base_ref"]
+        source = plan["branch"] or "parked"
+        target = plan["name"] or "detached"
+        start = f"{source} via {base}" if plan["op"] in ("reset", "park") else source
+        goal = " · " + plan["goal"]["goal"] if plan["goal"] else ""
+        print(safe_line(f"{plan['op']} · {start} → {target}{goal}"), flush=True)
         if preview:
-            check_lane(root, common, item["branch"], item["head"], approved=plan["protected"])
-            print("Local preview only. Live PR, CI, base and preparation checks still required.")
+            check_lane(root, common, plan["branch"], plan["head"], approved=plan["protected"])
+            print("Local preview only. Live evidence and preparation checks still required.")
             return
+        if args.operation:
+            with workspace_lock(directory, "scheduler") as lease, workspace_lock(directory, str(root)) as lock:
+                plan["base"] = prepare_reuse(args, db, root, common, plan, (lease, lock), mask)
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if plan["goal"]:
+                        task = goal_task(root, target, plan["base"], plan["goal"])
+                        assign_goal(db, plan["goal"], task, plan, common)
+                        result = f"Task #{task['id']} ready. Use dev factory brief or dev factory run."
+                    else:
+                        finish_reuse(db, root, common, plan, plan["target"] or plan["task"])
+                        result = ("Lane parked." if args.park else
+                                  f"Task #{plan['target']} restored. Inspect dev factory status before continuing.")
+                print(result)
+                return
+        if not settings["automation"]:
+            raise ValueError("Configure automation before dispatch or use --reset for manual work.")
         args.lane, args.through, args.dry_run = [root], "review", False
         return schedule(args, db, directory, common, root, mask, reuse=plan)
 
@@ -4248,13 +4584,12 @@ def schedule(args, db, directory, common, root, original_mask, *, reuse=None):
             if assign:
                 if task:
                     raise ValueError(f"Existing task in {lane}. Choose a free lane.")
-                task = dict(workspace=str(lane), branch=branch, goal=goals[index]["goal"],
-                            base=git("rev-parse", "HEAD", cwd=lane), kind="general", mode="build", risk="high")
-                task["acceptance"] = task["goal"]
+                task = goal_task(lane, branch, git("rev-parse", "HEAD", cwd=lane), goals[index])
             elif not task or task["mode"] != "build":
                 raise ValueError(f"Begin a build task in {lane} first.")
             else:
                 task = dict(task)
+                check_stack(db, task["id"], lane)
                 if last_delivery(db, task["id"]):
                     raise ValueError("Task already dispatched interactively. Inspect it before starting a new task.")
             rev = revision(lane)
@@ -4281,13 +4616,7 @@ def schedule(args, db, directory, common, root, original_mask, *, reuse=None):
         db.execute("BEGIN IMMEDIATE")
         for index, task, step, rev, _ in plans:
             if assign:
-                task["id"] = db.execute("""INSERT INTO tasks(workspace,branch,goal,acceptance,mode,risk,base,kind)
-                    VALUES(:workspace,:branch,:goal,:acceptance,:mode,:risk,:base,:kind)""", task).lastrowid
-                if reuse:
-                    finish_reuse(db, root, common, reuse, task)
-                if not db.execute("DELETE FROM queue WHERE id=? AND goal=?",
-                                  (goals[index]["id"], task["goal"])).rowcount:
-                    raise ValueError("Queue changed. Preview again.")
+                assign_goal(db, goals[index], task, reuse, common)
             checkpoint(db, task, step, "ready", rev, signature)
         db.commit()
         import signal
@@ -4373,6 +4702,7 @@ def advance(args, directory, common, task, step, rev, signature, fds, mask, stop
             print(safe_line(f"{tag} · {step} · {state} {detail}").rstrip(), flush=True)
 
         def validate():
+            check_stack(db, task["id"], root)
             settings, guidance, branch = require_local_build(args, root, common)
             if (branch != task["branch"] or recipe(settings) != signature
                     or root in popup_workspaces()):
@@ -5293,6 +5623,8 @@ def main():
         if common.name != ".git" or not guard.is_file() or guard.resolve() != guard:
             raise ValueError("Expected bin/guarded-merge in the primary checkout.")
         return subprocess.call([str(guard), str(args.pr), "--dry-run"], cwd=primary, umask=original_mask)
+    if settings["reuse_adapter"] and (request or action in ("queue", "take")):
+        raise ValueError("Use the configured controller for assignments and dispatch.")
     if request and settings["owner"] == "agent-grid":
         raise ValueError("Agent Grid owns this workspace. Use the existing controller. No brief sent.")
     if action in ("queue", "take") and (settings["owner"] == "agent-grid" or settings["harness"]):
@@ -5317,8 +5649,11 @@ def main():
         action == "queue" and not args.goals and not args.stdin and args.drop is None)
     guard = workspace_lock(directory, str(root)) if starting or request or action == "check" else nullcontext()
     with guard, database(directory, read_only and not request) as db:
-        if (starting or request or action == "check") and (claim := reuse_claim(db, root)) and claim["pending"]:
-            raise ValueError("Interrupted handoff. Inspect dev factory reuse.")
+        if (starting or request or action == "check") and (claim := reuse_claim(db, root)):
+            if claim["pending"]:
+                raise ValueError("Interrupted handoff. Inspect dev factory reuse.")
+            if "parked" in claim.keys() and claim["parked"]:
+                raise ValueError("Lane parked. Use dev factory reuse --reset to begin the next task.")
         if action in ("run", "resume"):
             return schedule(args, db, directory, common, root, original_mask)
         if action == "queue":
@@ -5439,6 +5774,7 @@ def main():
             if len(compact.encode()) < len(history.encode()):
                 text = compact
         if request:
+            check_stack(db, task["id"], root)
             if last_step(db, task["id"]):
                 raise ValueError("Task already scheduled. Inspect factory status before starting another task.")
             expected = os.environ.pop("DEV_FACTORY_EXPECT", "")
@@ -5507,6 +5843,8 @@ dev() {
             echo -e "  ${BLUE}dev factory report --check <f>${NC} Check a lane report against the delivery contract (--json)"
             echo -e "  ${BLUE}dev factory account${NC}          Check the signed-in GitHub login before a gh write (--json)"
             echo -e "  ${BLUE}dev factory reuse${NC}            Preview a handoff (--enable, --watch, --next, --disable)"
+            echo -e "  ${BLUE}dev factory reuse --reset${NC}    Take the next goal on a fresh branch, or --park to wait"
+            echo -e "  ${BLUE}dev factory reuse --stack ID${NC} Branch a queued goal here, or --resume TASK to switch back"
             echo -e "  ${BLUE}dev factory lanes${NC}            Inspect worktrees and reuse holds (--json)"
             echo -e "  ${BLUE}dev factory follow <PR>${NC}      Read cached PR evidence (--refresh or --import FILE)"
             echo -e "  ${BLUE}dev factory retro --merges${NC}   Show outstanding QA and retros for tracked merges"

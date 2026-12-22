@@ -305,7 +305,8 @@ add_branch() {
     [ "$status" -ne 0 ]
     [[ "$output" == *"$CODE/myrepo-x already exists"* ]]
     [ "$(windows dev-myrepo-grid)" = "1 myrepo" ]
-    run ! git -C "$repo" show-ref --verify --quiet refs/heads/x
+    run git -C "$repo" show-ref --verify --quiet refs/heads/x
+    [ "$status" -eq 1 ]
 }
 
 # A colleague's pushed branch: checked out from the remote and tracking it,

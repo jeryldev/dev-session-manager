@@ -396,3 +396,292 @@ with patch.object(sys, "platform", "linux"), patch.object(os, "getuid", return_v
     assert list(lane_processes(lane)) == [b"812345"]
 PY
 }
+
+@test "park keeps the queued goals, pins a clean detached base and reset starts a fresh unpaid task" {
+    enable_lane
+    ready
+    rm "$HOME/calls"
+    factory reuse --park --dry-run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *park* ]]
+    [ ! -e "$HOME/calls" ]
+    unchanged
+    factory reuse --park
+    [ "$status" -eq 0 ]
+    [ -z "$(git branch --show-current)" ]
+    [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ]
+    [ "$(git rev-parse topic)" = "$HEAD_SHA" ]
+    factory queue
+    [[ "$output" == *IO-123* ]]
+    factory reuse
+    [[ "$output" == *parked* ]]
+    factory reuse --reset
+    [ "$status" -eq 0 ]
+    [ "$(git branch --show-current)" = IO-123-ledger-reporting ]
+    factory brief
+    [[ "$output" == *IO-123* && "$output" != *"private old"* ]]
+    [ ! -e "$HOME/jobs" ]
+}
+
+@test "stack pins the open parent, takes only the selected goal and resumes an existing task" {
+    change "$PROFILE" 'd.update(reuse_prepare=["false"])'
+    enable_lane
+    refresh
+    rm "$HOME/calls"
+    factory reuse --stack 2 --dry-run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *topic* && "$output" == *"another goal"* ]]
+    [ ! -e "$HOME/calls" ]
+    factory reuse --stack 2
+    [ "$status" -eq 0 ]
+    [ "$(git branch --show-current)" = dsm/task-2-another-goal ]
+    [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ]
+    factory brief
+    [[ "$output" == *"topic"* && "$output" != *"private old"* ]]
+    factory queue
+    [[ "$output" == *IO-123* && "$output" != *"another goal"* ]]
+    git commit -q --allow-empty -m child
+    factory reuse --resume 1
+    [ "$status" -ne 0 ]
+    git push -qu origin HEAD
+    factory reuse --resume 1
+    [ "$status" -eq 0 ]
+    factory brief
+    [[ "$output" == *"private old"* ]]
+    factory reuse --resume 2
+    [ "$status" -eq 0 ]
+    [ "$(git branch --show-current)" = dsm/task-2-another-goal ]
+    factory history
+    [ "${#lines[@]}" -eq 2 ]
+    [ ! -e "$HOME/jobs" ]
+}
+
+@test "stack refuses changed remote evidence, untracked work and merged parents" {
+    enable_lane
+    refresh
+    touch unsaved
+    factory reuse --stack 1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *dirty* ]]
+    rm unsaved
+    change "$HOME/pr" 'd["head"]["sha"]="d"*40'
+    factory reuse --stack 1
+    [ "$status" -ne 0 ]
+    change "$HOME/pr" 'd["head"]["sha"]=os.environ["HEAD_SHA"]'
+    ready
+    factory reuse --stack 1
+    [ "$status" -ne 0 ]
+    unchanged
+}
+
+@test "standalone local Git can park and reset without GitHub, automation, a model or a profile" {
+    rm "$BATS_TEST_TMPDIR/stub-bin/git" "$PROFILE"
+    git remote remove origin
+    factory reuse --enable --git-only
+    [ "$status" -eq 0 ]
+    factory reuse --park
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"merged"* ]]
+    git -C "$ROOT" merge -q --ff-only topic
+    factory reuse --park
+    [ "$status" -eq 0 ]
+    factory reuse --reset
+    [ "$status" -eq 0 ]
+    [ "$(git branch --show-current)" = IO-123-ledger-reporting ]
+    [ ! -e "$HOME/calls" ]
+    [ ! -e "$HOME/jobs" ]
+}
+
+@test "a clean detached worktree at a configured base enrolls once and can run the queue" {
+    git -C "$HOME/upstream" branch trunk "$HEAD_SHA"
+    git fetch -q origin
+    change "$PROFILE" 'd.update(reuse_base="trunk")'
+    git -C "$ROOT" worktree add -q --detach "$CODE/new" origin/trunk
+    cd "$CODE/new"
+    enable_lane
+    factory lanes --json
+    printf '%s' "$output" | python3 -c 'import json,sys; assert any(x.get("reuse")=="parked" for x in json.load(sys.stdin))'
+    factory reuse --next
+    [ "$status" -eq 0 ]
+    [ "$(cat "$HOME/jobs")" = $'build\nreview' ]
+    factory resume
+    [ "$status" -eq 0 ]
+    [ "$(wc -l < "$HOME/jobs")" -eq 2 ]
+}
+
+@test "a changed stack parent blocks a child build and park requires the entire stack" {
+    enable_lane
+    refresh
+    factory reuse --stack 1
+    [ "$status" -eq 0 ]
+    git branch -f topic HEAD^
+    factory run
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"parent changed"* ]]
+    factory reuse --park
+    [ "$status" -ne 0 ]
+    [ ! -e "$HOME/jobs" ]
+    [ "$(git branch --show-current)" = IO-123-ledger-reporting ]
+}
+
+@test "an opted-in managed adapter gets one pinned request, no local task and no duplicate dispatch" {
+    mkdir -p "$ROOT/bin"
+    touch "$ROOT/bin/agent-grid"
+    cat > "$HOME/controller" <<'PY'
+#!/usr/bin/env python3
+import json,os,sys
+d=json.load(sys.stdin)
+assert d["operation"]=="stack" and d["target"]=="IO-430"
+assert d["head"]==os.environ["HEAD_SHA"] and d["branch"]=="topic"
+with open(os.environ["HOME"]+"/requests","a") as f: print(d["request_id"],file=f)
+print(json.dumps(dict(request_id=d["request_id"],state="accepted")))
+PY
+    chmod +x "$HOME/controller"
+    change "$PROFILE" 'd.update(reuse_adapter=[os.environ["HOME"]+"/controller"])'
+    factory reuse --stack IO-430 --dry-run
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/requests" ]
+    factory reuse --stack IO-430
+    [ "$status" -eq 0 ]
+    [[ "$output" == *accepted* ]]
+    factory reuse --stack IO-430
+    [ "$(wc -l < "$HOME/requests")" -eq 1 ]
+    [ "$(git branch --show-current)" = topic ]
+    [ ! -e "$HOME/jobs" ]
+    [ ! -e "$HOME/calls" ]
+    factory history
+    [ "${#lines[@]}" -eq 1 ]
+}
+
+@test "managed requests require a matching receipt and block retries until reconciled" {
+    cat > "$HOME/controller" <<'PY'
+#!/usr/bin/env python3
+import json,os,sys
+d=json.load(sys.stdin)
+with open(os.environ["HOME"]+"/requests","a") as f: print(d["request_id"],file=f)
+print('{"state":"accepted","request_id":"wrong"}')
+PY
+    chmod +x "$HOME/controller"
+    change "$PROFILE" 'd.update(reuse_adapter=[os.environ["HOME"]+"/controller"])'
+    factory reuse --park
+    [ "$status" -ne 0 ]
+    [[ "$output" == *unconfirmed* ]]
+    factory reuse --reset
+    [ "$status" -ne 0 ]
+    factory reuse --resolve-request wrong
+    [ "$status" -ne 0 ]
+    factory reuse --resolve-request "$(cat "$HOME/requests")"
+    [ "$status" -eq 0 ]
+    factory queue duplicate
+    [ "$status" -ne 0 ]
+    factory run
+    [ "$status" -ne 0 ]
+    mkdir -p .claude
+    touch .claude/learning-mode
+    factory reuse --park
+    [ "$status" -ne 0 ]
+    [ "$(wc -l < "$HOME/requests")" -eq 1 ]
+    [ ! -e "$HOME/jobs" ]
+}
+
+@test "Git-only remote lanes cannot automatically skip an untouched task or downgrade GitHub" {
+    factory reuse --enable --git-only
+    [ "$status" -ne 0 ]
+    rm "$BATS_TEST_TMPDIR/stub-bin/git"
+    factory reuse --enable
+    [ "$status" -ne 0 ]
+    factory reuse --enable --git-only
+    [ "$status" -eq 0 ]
+    factory reuse --reset
+    [ "$status" -eq 0 ]
+    factory reuse --next
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"unchanged"* ]]
+    factory queue
+    [[ "$output" == *"another goal"* ]]
+    [ ! -e "$HOME/jobs" ]
+}
+
+@test "park revocation retains only the ability to reapprove the verified idle checkout" {
+    enable_lane
+    ready
+    factory reuse --park
+    [ "$status" -eq 0 ]
+    factory begin unexpected
+    [ "$status" -ne 0 ]
+    factory reuse --disable
+    [ "$status" -eq 0 ]
+    factory reuse --reset
+    [ "$status" -ne 0 ]
+    enable_lane
+    factory reuse --reset
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/jobs" ]
+}
+
+@test "a three-level stack keeps one history and holds shared branches until the whole stack is idle" {
+    rm "$BATS_TEST_TMPDIR/stub-bin/git" "$PROFILE"
+    git remote remove origin
+    factory reuse --enable --git-only
+    [ "$status" -eq 0 ]
+    factory reuse --stack 1
+    [ "$status" -eq 0 ]
+    git commit -q --allow-empty -m child
+    child="$(git branch --show-current)"
+    factory reuse --stack 2
+    [ "$status" -eq 0 ]
+    git commit -q --allow-empty -m grandchild
+    leaf="$(git branch --show-current)"
+    factory reuse --resume 1
+    [ "$status" -eq 0 ]
+    git -C "$ROOT" merge -q --ff-only topic
+    factory reuse --park
+    [ "$status" -ne 0 ]
+    git -C "$ROOT" merge -q --ff-only "$leaf"
+    git worktree add -q "$CODE/busy" "$child"
+    touch "$CODE/busy/local"
+    factory reuse --park
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"another worktree"* ]]
+    [ -e "$CODE/busy/local" ]
+    git -C "$CODE/busy" switch --detach -q
+    factory reuse --resume 3
+    [ "$status" -eq 0 ]
+    [ "$(git branch --show-current)" = "$leaf" ]
+    factory reuse --park
+    [ "$status" -eq 0 ]
+    factory history
+    [ "${#lines[@]}" -eq 3 ]
+    [ ! -e "$HOME/jobs" ]
+}
+
+@test "upgrading a v3.17 lane previews read-only and preserves its approval on first switch" {
+    enable_lane
+    ready
+    # Build the previous schema without requiring SQLite DROP COLUMN.
+    export STATE_DB="$(find "$XDG_STATE_HOME" -name tasks.sqlite3 -print -quit)"
+    python3 - <<'PY'
+import os,sqlite3
+with sqlite3.connect(os.environ["STATE_DB"]) as db:
+    db.executescript("""
+        DROP TRIGGER hold_claim;
+        DROP TABLE lane_links;
+        DROP TABLE adapter_requests;
+        CREATE TABLE old AS SELECT workspace,identity,task,goal,pending,protected FROM reuse_lanes;
+        DROP TABLE reuse_lanes;
+        ALTER TABLE old RENAME TO reuse_lanes;
+    """)
+PY
+    factory reuse --dry-run
+    [ "$status" -eq 0 ]
+    python3 - <<'PY'
+import os,sqlite3
+with sqlite3.connect(os.environ["STATE_DB"]) as db:
+    assert 'parked' not in [r[1] for r in db.execute("pragma table_info(reuse_lanes)")]
+PY
+    factory reuse --park
+    [ "$status" -eq 0 ]
+    factory reuse --reset
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/jobs" ]
+}

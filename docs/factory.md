@@ -326,31 +326,79 @@ Press Esc to return. With an open grid, they use the selected row.
 
 ## Reuse a dedicated lane
 
-Press `u` on a selected grid row or run `dev factory reuse` in the lane.
-This is a local preview. In a managed project it identifies the owner, lane,
-Git holds and cached PR evidence. Agent Grid keeps its external lanes, numbered
-slots and leased workers separate. Hand the result to the existing controller.
-DSM never runs a recycle command or a second queue for that controller.
+Press `u` on a selected grid row or run `dev factory reuse` inside the
+lane. The default is a local preview. `dev factory lanes` shows the lane
+path, branch, holds and reuse status. `--json` adds `reuse` on enrolled lanes
+and includes the active task ID and stack parent when available.
 
-For a **standalone GitHub project**, use a dedicated linked worktree with an
-[automation profile](#supervised-execution), a current build task on its topic
-branch and an owner that can export [closeout evidence](#import-an-owner-snapshot).
-Reserve the directory for DSM. Close other shells, editors, jobs and agents
-using that path. The primary checkout, managed workflows, learning mode,
-stacked work and bases other than `main` are outside this automatic flow.
+### Choose the owner once
+
+For standalone work, reserve a linked worktree for DSM. Close other shells,
+editors, jobs and agents using that directory. Start with a build task on
+its topic branch, or an unused worktree detached at the configured base.
+Use `"reuse_base": "trunk"` in the local profile for a different base.
+The default is `main`. With an origin, enrollment of a new detached lane
+uses the cached origin ref. Reset fetches and verifies it before switching.
+
+- **GitHub** — run `dev factory reuse --enable`. Keep using the existing
+  [owner snapshot](#import-an-owner-snapshot) for completed work.
+- **Other Git origins or local-only Git** — run
+  `dev factory reuse --enable --git-only` to explicitly accept Git ancestry
+  as completion evidence. Every topic tip must be reachable from the fetched
+  origin base, or from the local base if there are no remotes. Squash merges
+  without ancestry cannot be verified this way. DSM has no provider evidence
+  for reviews, CI, tickets or retro here. Verify those yourself before choosing
+  this policy. Automatic handoff also stops on a task unchanged since assignment.
+- **Managed projects** — use the [existing controller](#managed-handoffs).
+  The primary checkout and learning mode are ineligible for local reuse.
+
+Approval is local to the directory, clone, origin and profile. No service
+starts. An automation profile is optional for manual switches.
+
+### Choose one transition
+
+Use `dev factory queue` to see **goal IDs** and `dev factory history` to see
+**task IDs**. Append `--dry-run` to preview a command locally. Live checks
+still run before a switch. These four commands never launch the DSM scheduler.
+
+| Action | What happens |
+|---|---|
+| `dev factory reuse --reset` | Take the oldest queued goal on a new branch from the verified base. Keep the old branches and task history. |
+| `dev factory reuse --stack 2` | Take goal 2 from the queue and branch at the current topic tip. Record the parent branch, exact commit and GitHub PR number when applicable. |
+| `dev factory reuse --resume 1` | Return to task 1 in this stack. The task keeps its checks and notes. No new task, brief delivery or queue entry is created. |
+| `dev factory reuse --park` | After closeout, detach at the verified base. Leave the queue intact. Use reset or the scheduler when ready. |
+
+For example, with an independent export next in the queue and a dependent
+report behind it, finish the parent build, push it and refresh the open
+GitHub PR with `dev factory follow 42 --refresh`. Preview
+`dev factory reuse --stack 2 --dry-run` and then run it without the preview
+flag. The child brief names the parent commit and PR target. Push the child
+before switching back to the parent. Use `dev factory status` to inspect
+the restored task and `dev factory resume` only to continue a saved execution.
+
+Stacking on GitHub requires one current open same-repository parent PR at
+the exact tip. Remote topics must match origin when stacking or switching
+between tasks. Keep local branches for the whole stack. A changed parent
+blocks further child execution until reconciled. DSM never opens or retargets
+PRs, rebases branches or force-pushes. For independent reset or park, **every**
+task in the connected stack must pass closeout, even when the parent is
+checked out. On GitHub each PR must ultimately land against the configured
+base. Retarget children through the existing review workflow as parents land.
+
+### Automated handoff
+
+With an [automation profile](#supervised-execution), queue independent work
+and start a single foreground wait in the approved lane.
 
 ```sh
-# Inside the dedicated lane, after reviewing its profile and exclusive ownership
-dev factory reuse --enable
 dev factory queue 'APP-123 Export the ledger as CSV'
 dev factory reuse --watch
 ```
 
-The approval stays local to this worktree and profile. It advances to the
-next assigned task on a successful switch. It does not launch a service.
-`--watch` waits in the foreground for **one** handoff. It watches the local
-SQLite store, without polling GitHub or asking an agent to check status.
-Ctrl-C cancels the wait. You can keep working in another checkout.
+`--watch` waits for **one** handoff. It watches the local SQLite store,
+without polling GitHub or asking an agent to check status. Ctrl-C cancels
+the wait. Git fetches alone do not wake it. Use `--next` once Git-only work
+has landed. In a GitHub project, supply the post-merge evidence below.
 
 Your existing closeout process can run these commands from the primary checkout
 or another worktree of this clone after the PR lands.
@@ -361,7 +409,7 @@ dev factory follow 42 --import /path/to/owner-closeout.json
 ```
 
 Only use a trusted, actual snapshot. The example open PR is insufficient.
-The watched head must match a same-repository PR merged into `main`. The
+The watched head must match a same-repository PR merged into the configured base. The
 owner snapshot must be at most 30 minutes old and include matching ticket
 closure and read-back, successful required CI, approved review and gate,
 QA posted or marked inapplicable, and a completed retro disposition with
@@ -375,22 +423,22 @@ authorized tasks. The oldest goal wins. A leading ticket such as `APP-123`
 produces `APP-123-export-the-ledger-as-csv`. Without a ticket DSM uses
 `dsm/task-<queue-id>-<description>`. Branch collisions stop the transition.
 
-### What changes at handoff
+### What changes during a GitHub reset
 
 1. DSM locks the scheduler and lane, checks Git and local processes, then
    verifies the live PR, Actions run attempts and absence of another open PR
-   on that branch. It fetches `origin/main` and confirms it contains the
+   on that branch. It fetches the base (normally `origin/main`) and checks for the
    recorded merge commit, including squash merges.
 2. DSM reserves the goal and creates a new branch at the fetched commit in the
    same directory. The old branch, primary checkout and task history survive.
    DSM never calls a hard reset, cleans files, deletes branches or resets a DB.
 3. Optionally set `"reuse_prepare": ["bin/prepare-lane"]` in the trusted
-   local profile **before** approval. This command runs on the new base with
+   local profile **before** approval. Only a reset (manual or automated) runs this command with
    no stdin. Use an existing idempotent project check for dependencies,
    environment health or schema compatibility. Review what that command can
    change. A nonzero exit, missing required file, changed head or dirty result
    stops dispatch. DSM does not infer permission to run migrations.
-4. The existing scheduler takes one goal and starts a fresh build, checks and
+4. With `--next` or `--watch`, the scheduler starts a fresh build, checks and
    independent review. New tasks get their own evidence and brief. Custom
    adapters must start fresh sessions. Use `dev factory status` and
    `dev factory resume` for a task that already started.
@@ -415,6 +463,40 @@ is never replayed automatically. Inspect edits and any side effects first.
 It leaves the files, branches and queued goal in place. You can then finish
 preparation manually and use `dev factory take ID` on the verified branch.
 Review ownership again before re-enabling reuse.
+
+### Managed handoffs
+
+In Agent Grid, Harness or RCL projects, the default preview identifies the
+lane and shows local holds and cached PR evidence. Keep external worktrees
+and numbered slots separate even if their numbers match. The controller
+owns assignment, provisioning, review, closeout and recycling. DSM does
+not infer a controller command from repository files.
+
+If the controller supports a request interface, configure an explicitly
+trusted executable in the **local profile**, for example
+`"reuse_adapter": ["/absolute/path/to/controller-bridge"]`. This also
+disables DSM's local queue and scheduler for that profile. There is no
+bundled bridge. Without one, managed handoffs remain advisory.
+
+Only explicit reset, stack, resume or park requests invoke the bridge.
+For stack and resume use the controller's target identifier. A preview
+does not contact the owner. DSM sends one JSON object over stdin from
+the primary checkout, with `version` (1), `operation`, `target` (null for
+reset and park), `workspace`, `lane`, `kind`, `branch`, `head` and `request_id`.
+No task text, prior notes or model prompts are included. The controller
+must recheck the exact lane identity, ownership, locks, live jobs, Git
+state and project policy, and deduplicate by request ID. Return exit 0
+and `{"request_id":"<same ID>","state":"accepted"}` on stdout within
+30 seconds. Acceptance only acknowledges the request. Check the controller
+for the actual outcome and any work it launches.
+
+DSM remembers accepted requests in the existing SQLite store. Repeating
+the same request from the same lane and commit does not send it again.
+An uncertain response blocks further requests for that lane. Check with
+the owner first. Only after reconciling the outcome, use
+`dev factory reuse --resolve-request ID` to clear that hold. This command
+does not resend anything. No local task, Git switch or preparation hook
+is part of the controller request.
 
 ## Follow a pull request
 
