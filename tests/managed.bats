@@ -380,3 +380,143 @@ SH
     [[ "$output" == *"already assigned"* ]]
     untouched
 }
+
+observe_sources() {
+    cat >"$GH_BIN" <<'SH'
+#!/bin/sh
+echo "$@" >>"$HOME/calls"
+case "$*" in
+ "pr list "*"--head IO-123/ledger "*) cat "$HOME/branches" ;;
+ "pr view 7 "*) cat "$HOME/branches" | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)[0]))' ;;
+ *) exit 33 ;;
+esac
+SH
+    cat >"$BATS_TEST_TMPDIR/stub-bin/infraone" <<'SH'
+#!/bin/sh
+echo "$@" >>"$HOME/calls"
+case "$*" in
+ "harness show IO-123 --no-images --json") cat "$HOME/ticket" ;;
+ "harness review status allocator-one/allocator-one#7 --json") cat "$HOME/rcl" ;;
+ *) exit 33 ;;
+esac
+SH
+    chmod +x "$BATS_TEST_TMPDIR/stub-bin/infraone"
+    cat >"$HOME/branches" <<JSON
+[{"number":7,"state":"OPEN","headRefName":"IO-123/ledger","headRefOid":"$HEAD_SHA","baseRefName":"main","baseRefOid":"$BASE_SHA","isCrossRepository":false,"mergeCommit":null}]
+JSON
+    cat >"$HOME/ticket" <<JSON
+{"identifier":"IO-123","state":{"type":"started"},"blocked":false,"description":"PRIVATE",
+"pull_requests":[{"repo":"allocator-one/allocator-one","number":6,"state":"open"},{"repo":"allocator-one/allocator-one","number":7,"state":"open"}]}
+JSON
+    cat >"$HOME/rcl" <<JSON
+{"repo":"allocator-one/allocator-one","pr_number":7,"head":{"sha":"$HEAD_SHA","base_ref":"main","base_sha":"$BASE_SHA","is_cross_repository":false,"merged":false},
+"enforced":{"status":"stale","head_sha":"$HEAD_SHA","base_mismatch":null,"conclusive":null},"advisory":{"status":"converged","message":"PRIVATE"}}
+JSON
+}
+
+@test "live observation reads only exact external PR, Harness and enforced RCL, even on dirty lanes" {
+    observe_sources
+    touch "$LANE/dirty"
+    factory managed --observe --json
+    [ "$status" -eq 0 ]
+    [[ "$output" == *dirty* && "$output" == *'"pr": 7'* && "$output" == *'"rcl": "stale"'* && "$output" == *started* ]]
+    [[ "$output" != *PRIVATE* && "$output" != *converged* && "$output" != *demo* && "$output" != *'"operation"'* ]]
+    [ "$(wc -l <"$HOME/calls")" -eq 3 ]
+    [ ! -d "$XDG_STATE_HOME/dev-session-manager/factory" ]
+    untouched
+}
+
+@test "observation cannot run a handoff or leak a token even with approved live receipts" {
+    approve
+    landed
+    observe_sources
+    for arg in --watch --once --disable '--approve=any'; do
+        factory managed --observe "$arg"
+        [ "$status" -ne 0 ]
+    done
+    factory managed --ledger missing --once
+    [ "$status" -ne 0 ]
+    factory managed --observe --json
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"$token"* && "$output" != *'"operation"'* ]]
+    factory managed --json
+    [[ "$output" == *'"approved": true'* && "$output" == *reset* ]]
+    untouched
+}
+
+@test "observation refuses forks, drift, multiple matching PRs and unrelated ticket links before review" {
+    observe_sources
+    cp "$HOME/branches" "$HOME/original"
+    for expr in 'd[0]["isCrossRepository"]=True' 'd[0]["headRefOid"]="a"*40' 'd.append(dict(d[0],number=6))' 'd[0]["headRefName"]="IO-123/other"' 'd[0]["number"]=8'; do
+        cp "$HOME/original" "$HOME/branches"
+        change "$HOME/branches" "$expr"
+        factory managed --observe
+        [ "$status" -eq 0 ]
+        [[ "$output" == *Hold* && "$output" != *converged* ]]
+    done
+    ! grep -q 'review status' "$HOME/calls"
+    untouched
+}
+
+@test "observed closeout reuses the ledger and verifies the merged head without importing it" {
+    observe_sources
+    printf '#7 | IO-123 | PRIVATE | date | pending\n' >"$HOME/log"
+    change "$HOME/branches" 'd[0].update(state="MERGED",mergeCommit={"oid":"c"*40})'
+    change "$HOME/ticket" 'd.update(state=dict(type="completed"));d["pull_requests"][1]["state"]="merged"'
+    change "$HOME/rcl" 'd["head"].update(merged=True,reviewed_head_sha=os.environ["HEAD_SHA"],merge_commit_sha="c"*40);d["enforced"].update(status="converged",conclusive=True)'
+    factory managed --observe --ledger "$HOME/log" --json
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"rcl": "converged"'* && "$output" == *'"retro": "pending"'* && "$output" != *PRIVATE* ]]
+    [ "$(wc -l <"$HOME/calls")" -eq 3 ]
+    git -C "$LANE" switch -q --detach
+    factory managed --observe --ledger "$HOME/log"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'#7'* && "$output" == *converged* && "$output" == *pending* ]]
+    [ ! -d "$XDG_STATE_HOME/dev-session-manager/factory" ]
+    [ ! -e "$HOME/prepared" ]
+}
+
+@test "stale base, inconclusive enforced reviews and unavailable providers never imply convergence" {
+    observe_sources
+    change "$HOME/rcl" 'd["enforced"].update(status="converged",conclusive=False)'
+    factory managed --observe
+    [ "$status" -eq 0 ]
+    [[ "$output" != *converged* ]]
+    change "$HOME/rcl" 'd["enforced"]["conclusive"]=True;d["head"]["base_sha"]="a"*40'
+    factory managed --observe
+    [[ "$output" != *converged* ]]
+    echo 'PRIVATE' >"$HOME/ticket"
+    factory managed --observe
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'Harness unavailable'* && "$output" != *PRIVATE* ]]
+    untouched
+}
+
+@test "a checkout change during observation discards the old PR association" {
+    observe_sources
+    sed 's|cat "$HOME/rcl"|"$REAL_GIT" -C "$LANE" switch -q --detach; cat "$HOME/rcl"|' \
+        "$BATS_TEST_TMPDIR/stub-bin/infraone" >"$HOME/reader"
+    cat "$HOME/reader" >"$BATS_TEST_TMPDIR/stub-bin/infraone"
+    factory managed --observe --json
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lane changed during observation"* && "$output" != *'"pr"'* ]]
+}
+
+@test "ambiguous closeouts and invalid registries cannot trigger remote lookups" {
+    observe_sources
+    git -C "$LANE" switch -q --detach
+    printf '#7 | IO-123 | x | date | pending\n#8 | IO-456 | x | date | pending\n#7 | IO-999 | x | date | pending\n' >"$HOME/log"
+    factory managed --observe --ledger "$HOME/log"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'ambiguous ledger'* ]]
+    git -C "$LANE" switch -q IO-123/ledger
+    mkdir .agent-grid/external-worktrees.lock
+    factory managed --observe
+    [ "$status" -ne 0 ]
+    rmdir .agent-grid/external-worktrees.lock
+    echo database=wrong >>"$REG"
+    factory managed --observe
+    [ "$status" -ne 0 ]
+    [ ! -e "$HOME/calls" ]
+    untouched
+}

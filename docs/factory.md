@@ -520,6 +520,38 @@ controller or launches a model. Look for an exact PR match, the proposed
 operation and any holds. A preview cannot establish live CI or exclusive
 access. The owner decides when a lane is idle and assigns the next ticket.
 
+#### Observe Allocator One
+
+Run a one-time status check from the primary checkout with authenticated
+`gh` and `infraone` CLIs. This is the only managed preview that contacts
+these services. It works before you configure the bridge.
+
+```sh
+dev factory managed --observe
+dev factory managed --observe --ledger /path/to/retro-queue.md --json
+```
+
+DSM reads Agent Grid's registered external worktrees, including dirty lanes.
+For each recognized ticket branch it looks up the exact GitHub branch and
+commit in the same repository. A missing, ambiguous or truncated match
+stops the lookup for that lane. DSM checks that Harness links the ticket
+to that PR, then reads the **enforced** RCL verdict for the same head and
+base. A missing CLI, unavailable service or inconsistent result produces a
+hold. If a lane changes during the check, DSM discards its PR association.
+
+The optional ledger uses the [retro comparison](#reconcile-one-retro-per-merge)
+format. Only the last listed PR is checked, even if its branch has already
+left the pool. A ledger entry alone cannot establish a merge. DSM ignores
+note paths and never updates the ledger. Matching reads are shared within
+the invocation.
+
+The report goes to stdout. DSM stores no receipts, changes no approvals,
+and starts no watcher, agents, reviews or handoffs. It never resets a
+worktree or database. CI, QA and the owner's release of the lane remain
+unverified. Even a completed ticket with a converged review gives no
+permission to reuse a lane. Observation cannot be combined with
+`--approve`, `--disable`, `--once` or `--watch`.
+
 #### One-time setup for Allocator One
 
 The [external worktree bridge](../contrib/allocator-one-handoff.py) is an

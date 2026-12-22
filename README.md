@@ -186,6 +186,11 @@ After one-time approval, `dev factory managed --watch` responds to new owner
 receipts. The controller retains its own assignments and sessions. Numbered
 slots and leased workers are excluded. Upgrading alone enables no automation.
 
+In the Allocator One primary checkout, `dev factory managed --observe`
+checks GitHub, Harness and the existing enforced RCL review once. Add
+`--ledger FILE` to [inspect the last recorded closeout](docs/factory.md#observe-allocator-one)
+after a lane changes tasks. No adapter or approval is needed.
+
 ### Run a local build through review
 
 Press **prefix + F**, select a workspace and press `o` for [one-time setup](docs/factory.md#one-time-project-setup).

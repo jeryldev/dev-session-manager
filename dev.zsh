@@ -8,7 +8,7 @@
 # Repository: https://github.com/jeryldev/dev-session-manager
 
 # Version
-DEV_VERSION="3.19.0"
+DEV_VERSION="3.20.0"
 
 # This file, sourced or executed: key bindings run it again from tmux. Made
 # absolute but not resolved: Homebrew's bin/dev is a symlink into a versioned
@@ -1877,7 +1877,9 @@ def parser():
         "--json", action="store_true")
     pool = command("managed", "observe Agent Grid external handoffs or process new owner receipts")
     pool.add_argument("--json", action="store_true", help="emit one compact report per change")
+    pool.add_argument("--ledger", type=Path, metavar="FILE", help="with --observe, check the last retro entry")
     mode = pool.add_mutually_exclusive_group()
+    mode.add_argument("--observe", action="store_true", help="read Allocator One GitHub, Harness and RCL status once without importing or acting")
     mode.add_argument("--approve", metavar="TOKEN", help="approve the reviewed pool and adapter for future handoffs")
     mode.add_argument("--disable", action="store_true", help="revoke managed approval without touching worktrees")
     mode.add_argument("--watch", action="store_true", help="process receipts as the local evidence store changes")
@@ -2940,7 +2942,7 @@ def follow(args, directory):
             print("No tracked PRs. Use dev factory follow PR --refresh.")
 
 
-def compare_ledger(rows, path):
+def read_ledger(path):
     # A human ledger can suggest outstanding work but cannot prove a merge
     # or a review. Never follow its paths or store its text.
     if not path.is_file() or path.is_symlink():
@@ -2963,7 +2965,15 @@ def compare_ledger(rows, path):
         if not ticket or not pointer or pointer == "?" or state == "unknown":
             invalid += 1
             state = "unknown"
-        entries.setdefault(int(number[1:]), set()).add((ticket, state))
+        # Keep the last occurrence last, including repeated or conflicting PRs.
+        pr = int(number[1:])
+        entries[pr] = entries.pop(pr, set())
+        entries[pr].add((ticket, state))
+    return entries, invalid
+
+
+def compare_ledger(rows, path):
+    entries, invalid = read_ledger(path)
     counts = dict(pending=0, done=0, ambiguous=0)
     for matches in entries.values():
         state = next(iter(matches))[1] if len(matches) == 1 else "unknown"
@@ -4398,6 +4408,7 @@ def assign_goal(db, goal, task, reuse=None, common=None):
 # Managed handoffs consume the existing owner's PR snapshots. There is no
 # second queue, task, retro or local model dispatch.
 ALLOCATOR = "allocator-one/allocator-one"
+ALLOCATOR_BRANCH = re.compile(r"(IO-[1-9][0-9]*)/[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 def managed_pool(common):
@@ -4511,9 +4522,8 @@ def managed_decision(db, common, settings, repo, row, approval):
         raise ValueError("Controller reports active jobs or dependent work.")
     target = handoff["target"]
     if repo == ALLOCATOR:
-        pattern = r"IO-[1-9][0-9]*/[a-z0-9]+(?:-[a-z0-9]+)*"
-        if (not re.fullmatch(pattern, item["branch"]) or item["ticket"] != item["branch"].split("/")[0]
-                or (target and not re.fullmatch(pattern, target))):
+        if (not ALLOCATOR_BRANCH.fullmatch(item["branch"]) or item["ticket"] != item["branch"].split("/")[0]
+                or (target and not ALLOCATOR_BRANCH.fullmatch(target))):
             raise ValueError("Allocator One requires a matching IO ticket and IO-123/short-name branch.")
     if item["state"] == "merged":
         if db.execute("SELECT 1 FROM turnovers WHERE repo=? AND pr=?", (repo, item["pr"])).fetchone():
@@ -4613,11 +4623,155 @@ def managed_send(db, common, payload, item, token, mask):
         return dict(payload, start=base, state="completed")
 
 
+def observation_read(*argv):
+    # Keep provider output (including ticket prose and diagnostics) out of
+    # the report, task database, agent prompts and handoff protocol.
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", NO_UPDATE_NOTIFIER="1")
+    proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=15, env=env)
+    require_field(not proc.returncode and len(proc.stdout) <= 4 * 1024 * 1024)
+    return json.loads(proc.stdout, object_pairs_hook=unique_keys)
+
+
+def observe_pr(item, read, *, branch=None, head=None, number=None):
+    ticket = item["ticket"]
+    holds = item["holds"]
+    fields = "number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,mergeCommit"
+    options = ["-R", "github.com/" + ALLOCATOR, "--json", fields]
+    source = "GitHub"
+    try:
+        if number is None:
+            pulls = read("gh", "pr", "list", *options, "--head", branch, "--state", "all", "--limit", "10")
+            require_field(isinstance(pulls, list))
+            matches = [p for p in pulls if p["headRefName"] == branch and p["headRefOid"] == head]
+            if len(matches) != 1 or len(pulls) >= 10:
+                holds.append("no unique PR at local head" if pulls else "no PR on branch")
+                return
+            pr = matches[0]
+        else:
+            pr = read("gh", "pr", "view", str(number), *options)
+            match = ALLOCATOR_BRANCH.fullmatch(pr["headRefName"])
+            require_field(pr["number"] == number and pr["state"] == "MERGED" and match and match[1] == ticket)
+        number, head = pr["number"], pr["headRefOid"]
+        state = pr["state"].lower()
+        merged = state == "merged"
+        require_field(positive(number) and valid_sha(head) and valid_sha(pr["baseRefOid"])
+                      and pr["isCrossRepository"] is False and state in ("open", "closed", "merged")
+                      and (not merged or valid_sha(pr["mergeCommit"]["oid"])))
+        item.update(pr=number, state=state, head=head)
+        if pr["baseRefName"] != "main":
+            holds.append("check parent branch")
+        if not merged:
+            holds.append("PR " + state)
+
+        source = "Harness"
+        issue = read("infraone", "harness", "show", ticket, "--no-images", "--json")
+        links = [p for p in issue["pull_requests"] if p["repo"] == ALLOCATOR and positive(p["number"])
+                 and p["number"] == number]
+        require_field(issue["identifier"] == ticket and len(links) == 1 and links[0]["state"] == state
+                      and type(issue["blocked"]) is bool)
+        phase = issue["state"]["type"]
+        require_field(phase in ("backlog", "unstarted", "started", "completed", "canceled", "triage"))
+        item.update(harness=phase, blocked=issue["blocked"])
+        if issue["blocked"] or (merged and phase != "completed"):
+            holds.append("Harness blocked" if issue["blocked"] else "ticket incomplete")
+
+        source = "RCL"
+        review = read("infraone", "harness", "review", "status", f"{ALLOCATOR}#{number}", "--json")
+        ref, gate = review["head"], review["enforced"]
+        require_field(review["repo"] == ALLOCATOR and positive(review["pr_number"]) and review["pr_number"] == number
+                      and ref["is_cross_repository"] is False and ref["merged"] is merged
+                      and ref["sha"] == head and ref["base_ref"] == pr["baseRefName"]
+                      and ref["base_sha"] == pr["baseRefOid"] and gate["head_sha"] == head
+                      and (gate["base_mismatch"] is None or gate["base_mismatch"] is False)
+                      and (not merged or (ref["reviewed_head_sha"] == head
+                                          and ref["merge_commit_sha"] == pr["mergeCommit"]["oid"])))
+        verdict = gate["status"]
+        require_field(verdict in ("converged", "stale", "pending", "running", "failed", "blocked", "missing")
+                      and (verdict != "converged" or gate["conclusive"] is True))
+        item["rcl"] = verdict
+        if verdict != "converged":
+            holds.append("RCL " + verdict)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        holds.append(source + " unavailable or mismatched")
+
+
+def observe_allocator(args, common):
+    # Separate path from approval, receipt import and controller dispatch.
+    settings, repo, rows, _, holds = managed_pool(common)
+    if repo != ALLOCATOR or not settings["harness"] or not settings["rcl"]:
+        raise ValueError("Observation requires Allocator One with Harness and RCL.")
+    if (common.parent / ".agent-grid/external-worktrees.lock").exists() or any(
+            reason != "configure a trusted reuse_adapter" for reason in holds):
+        raise ValueError("Check managed pool holds before contacting services.")
+    entries, invalid = read_ledger(args.ledger) if args.ledger else ({}, 0)
+    report = dict(repository=repo, mode="observe", observed_at=int(time.time()), lanes=[],
+                  unverified=["owner handoff", "CI", "QA"])
+    cache = {}
+
+    def read(*argv):
+        if argv not in cache:
+            cache[argv] = observation_read(*argv)
+        return cache[argv]
+
+    merged = {}
+    for row in rows:
+        item = dict(lane=row["id"], head=row["head"], holds=[])
+        report["lanes"].append(item)
+        match = ALLOCATOR_BRANCH.fullmatch(row["branch"] or "")
+        if not match:
+            item["holds"] = row["holds"] + ["detached or unknown branch"]
+            continue
+        item["ticket"] = match[1]
+        observe_pr(item, read, branch=row["branch"], head=row["head"])
+        if item.get("state") == "merged":
+            merged[item["pr"], item["ticket"]] = {k: v for k, v in item.items() if k != "lane"}
+        item["holds"] = row["holds"] + item["holds"]
+    if args.ledger:
+        last = report["closeout"] = dict(holds=[])
+        number = next(reversed(entries), None)
+        matches = entries.get(number, set())
+        if invalid or len(matches) != 1 or not re.fullmatch(r"IO-[1-9][0-9]*", next(iter(matches))[0]):
+            last["holds"].append("empty, invalid or ambiguous ledger")
+        else:
+            ticket, retro = next(iter(matches))
+            last.update(ticket=ticket, retro=retro)
+            known = merged.get((number, ticket))
+            if known:
+                last.update(known)
+            else:
+                observe_pr(last, read, number=number)
+            if retro == "pending":
+                last["holds"].append("retro pending")
+    # A developer can switch, edit or re-register a lane during network reads.
+    # Discard its stale association, keeping independent PR history separate.
+    current = {r["id"]: r for r in lane_inventory(common.parent, common) if r["kind"] == "external"}
+    for row, item in zip(rows, report["lanes"]):
+        if current.get(row["id"]) != row or (common.parent / ".agent-grid/external-worktrees.lock").exists():
+            item.clear()
+            item.update(lane=row["id"], holds=["lane changed during observation"])
+    if args.json:
+        print(json.dumps(report))
+        return
+    print("Allocator One · observation only · " + ", ".join(report["unverified"]) + " unverified")
+    for item in report["lanes"] + ([report["closeout"]] if args.ledger else []):
+        parts = [item.get("lane", "Last ledger entry"), item.get("ticket", "")]
+        if "pr" in item:
+            parts.append(f"#{item['pr']}" + (" merged" if item["state"] == "merged" else ""))
+        for key, name in (("harness", "Harness"), ("rcl", "RCL"), ("retro", "retro")):
+            if key in item and name + " " + item[key] not in item["holds"]:
+                parts.append(name + " " + item[key])
+        if item["holds"]:
+            parts.append("Hold · " + ", ".join(item["holds"]))
+        print(safe_line(" · ".join(filter(None, parts))))
+
+
 def managed(args, root, common, mask):
     directory = state_directory(common)
     active = args.once or args.watch
-    if (active or args.approve is not None or args.disable) and root != common.parent:
+    if (active or args.approve is not None or args.disable or args.observe) and root != common.parent:
         raise ValueError("Run the managed controller from the primary checkout.")
+    if args.observe:
+        return observe_allocator(args, common)
     if args.disable:
         with workspace_lock(directory, "managed"), closing(database(directory)) as db, db:
             db.execute("DELETE FROM managed_approval")
@@ -5944,8 +6098,10 @@ def main():
         args.lane = [p.resolve() for p in args.lane]
     if action == "report":
         args.check = args.check.resolve()
-    if action == "retro" and args.ledger:
-        if not args.merges:
+    if action in ("retro", "managed") and args.ledger:
+        if action == "managed" and not args.observe:
+            raise ValueError("Use --ledger with managed --observe.")
+        if action == "retro" and not args.merges:
             raise ValueError("Use --ledger with retro --merges.")
         args.ledger = args.ledger.absolute()
     if action == "follow" and args.import_file:
@@ -6205,6 +6361,7 @@ dev() {
             echo -e "  ${BLUE}dev factory reuse --reset${NC}    Take the next goal on a fresh branch, or --park to wait"
             echo -e "  ${BLUE}dev factory reuse --stack ID${NC} Branch a queued goal here, or --resume TASK to switch back"
             echo -e "  ${BLUE}dev factory managed${NC}          Inspect Agent Grid handoffs (--approve TOKEN, --once, --watch)"
+            echo -e "  ${BLUE}dev factory managed --observe${NC} Read Allocator One status once (optional --ledger FILE)"
             echo -e "  ${BLUE}dev factory lanes${NC}            Inspect worktrees and reuse holds (--json)"
             echo -e "  ${BLUE}dev factory follow <PR>${NC}      Read cached PR evidence (--refresh or --import FILE)"
             echo -e "  ${BLUE}dev factory retro --merges${NC}   Show outstanding QA and retros for tracked merges"
